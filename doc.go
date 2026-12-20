@@ -2,146 +2,89 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package takt provides an abstract proactor runner for
-// [code.hybscloud.com/kont] computations.
+// Package takt runs [code.hybscloud.com/kont] computations by dispatching
+// operations directly or matching asynchronous replies to waiting computations.
 //
-// Responsibility remains split by layer:
+// A suspension holds an operation and the rest of the computation. One reply
+// consumes that suspension and can produce another. A write that fills a
+// buffer partway through a message can stay suspended while its dispatcher
+// remembers the offset. The next attempt then writes only the remaining bytes.
 //
-//   - [code.hybscloud.com/iox] classifies outcome/progress evidence
-//   - [code.hybscloud.com/kont] defines suspension and resumption shape
-//   - [code.hybscloud.com/cove] carries explicit context across suspension boundaries
-//   - takt advances and resubmits suspended computations
+// # Direct dispatch
 //
-// takt dispatches suspended operations through [Dispatcher] and uses `iox`
-// classification at the execution boundary instead of redefining it.
+// Use [Step] to run a kont.Expr until it returns a result or suspends.
+// Pass the pending suspension to [Advance] for one [Dispatcher] call.
+// Keep the returned pointer. A nil pointer marks the final result, even when
+// the result is the zero value. To abandon a pending suspension, call Discard.
 //
-// # Primary Operational Surface
+// [code.hybscloud.com/iox.Classify] determines whether to deliver a reply.
+// A nil error or [code.hybscloud.com/iox.ErrMore] delivers it once. The
+// latter leaves the interaction live. [code.hybscloud.com/iox.ErrWouldBlock]
+// and other failures return the original suspension. The dispatcher retains
+// any partial progress. Advance returns the dispatch error unchanged.
+// WouldBlock takes precedence when a wrapped error matches both signals.
 //
-//   - Stepping: [AdvanceSuspension] and [Advance] dispatch one observed suspension at a time
-//   - Event loop: [Loop] admits bounded computations and drives a [Backend] (submit/poll)
-//   - Stream loop: [SubscriptionLoop] drives route-indexed stream observations through a [SubscriptionBackend]
+// Use [AdvanceSuspension] with a [code.hybscloud.com/cove.SuspensionView]
+// to carry context across a step. For example, track writability and peer
+// permission with [code.hybscloud.com/tempo.Both]. Check both with
+// [code.hybscloud.com/cove.CheckSuspension] before each attempt and protect
+// the checked conditions through dispatch and resumption.
 //
-// # Convenience Surface
+// When the caller can wait, [Exec] runs a kont.Eff and [ExecExpr] runs a
+// kont.Expr. Both retry WouldBlock with adaptive backoff and panic on
+// dispatch failure. [Reify] and [Reflect] convert between representations.
+// Copies of a pending reified expression share a single invocation.
 //
-//   - Blocking: [Exec]/[ExecExpr] wait on ErrWouldBlock with adaptive backoff
-//   - Error-aware blocking: [ExecError]/[ExecErrorExpr] return [code.hybscloud.com/kont.Either]
-//   - Stepping with errors: [StepError]/[AdvanceError] preserve the [code.hybscloud.com/kont.Either] result at each step
-//   - Contextual stepping: [AdvanceSuspension] applies the same one-operation
-//     movement law to contextual suspension carriers such as
-//     [code.hybscloud.com/cove.SuspensionView] without making takt own their
-//     context
-//   - Bridge helpers: [Step] reuses [code.hybscloud.com/kont.StepExpr]; [Reify] and [Reflect] re-export the `kont` conversions so callers do not need a second import
-//   - Lifecycle: [Loop.Failed], [Loop.Drain], [SubscriptionLoop.Failed], [SubscriptionLoop.Drain], [ErrDisposed], [ErrLiveTokenReuse], [ErrLiveRouteReuse], and [ErrUnsupportedMultishot] expose terminal fatal states
+// [ExecError] and [ExecErrorExpr] handle matching error effects before
+// dispatch and return a [code.hybscloud.com/kont.Either]. For manual
+// execution, pair [StepError] with [AdvanceError]. A normal return produces
+// Right. A matching Throw produces Left and ends the computation.
 //
-// # iox Classification
+// # One reply per request
 //
-//   - nil: success at the observed boundary
-//   - [code.hybscloud.com/iox.ErrMore]: the interaction remains live
-//   - [code.hybscloud.com/iox.ErrWouldBlock]: further progress requires readiness or retry
-//   - failure: an ordinary error at the observed boundary
+// [Loop] drives a [Backend] on the caller's goroutine. [Loop.Submit] and
+// [Loop.SubmitExpr] reserve a slot before evaluating the program. On local
+// capacity refusal, the caller can submit the untouched program later.
+// [Loop.SubmitSuspension] transfers a pending suspension only on success.
 //
-// Progress quantities and resource custody are separate from these controls.
-// Dispatch uses [code.hybscloud.com/iox.Classify]: when an error matches both
-// semantic sentinels, WouldBlock takes precedence and the continuation stays owned.
-// [Dispatcher] requires a valid reply on nil or ErrMore and retains partial
-// work on WouldBlock. Whole-program completion is indicated by the absence of
-// a successor suspension, not merely by a successful dispatch.
+// [Loop.Poll] offers queued operations, accounts for the entire batch of
+// completions, then resumes eligible replies in observation order. Successors
+// reuse the same slot in a later round. [WithMaxCompletions] limits each
+// phase independently. [Loop.Pending] counts local computations. [Loop.Ready]
+// excludes deferred retries. Arrange a wake or retry deadline before waiting.
 //
-// Event-loop backends report infrastructure poll failures directly from
-// [Backend.Poll]. [Loop.Poll] and [Loop.Run] keep poll failures separate from
-// completion classification: poll-level [code.hybscloud.com/iox.ErrWouldBlock]
-// is treated as idle, while completion-level
-// [code.hybscloud.com/iox.ErrWouldBlock] defers the same suspension to a later
-// offer round without marking that tick as progress. This requires retirement
-// with no reply or hidden partial progress. [Backend.Submit] must
-// return a token that is unique among all submissions still live in the loop;
-// if a backend reuses a live token, [Loop.Poll] and [Loop.Run] surface
-// [ErrLiveTokenReuse]. Completion-level [code.hybscloud.com/iox.ErrMore] records
-// [ErrUnsupportedMultishot]: its submission remains live and cannot resume the
-// same affine continuation repeatedly. Use [SubscriptionLoop] with a binding
-// that owns the native stream lifetime.
+// WouldBlock has different meanings at each backend call. A refused Submit
+// leaves the operation queued. An idle Poll returns no completions. A matched
+// WouldBlock completion permits retry only if the old request retired with
+// no reply or hidden partial progress.
 //
-// The full fetched batch is accounted before replies resume. A batch fault
-// may still permit earlier stable replies to resume; their successors and the
-// remaining suspensions are discarded under the binding's abort contract.
-// [Loop.Poll] returns completed prefix results first and reports the stored
-// error on a later call. [Loop.Run] returns collected results with that error.
+// Each live [Token] must be unique. A matched success or operation failure
+// delivers [Completion.ResumeValue], which must include any operation error.
+// A matched ErrMore records [ErrUnsupportedMultishot]. Earlier stable replies
+// in that batch can still finish. Poll returns their results before reporting
+// the stored error on the next call. [Loop.Run] uses adaptive backoff and
+// returns collected results together with any error.
 //
-// [SubscriptionLoop] is the abstract stream counterpart to [Loop]. It uses a
-// [RouteID] made from a [Token] and generation, returns opaque [Subscription]
-// handles, and polls [StreamCompletion] values. [NewSubscriptionLoop] requires
-// a positive route capacity. When all slots are in use, [SubscriptionLoop.Subscribe]
-// returns [code.hybscloud.com/iox.ErrWouldBlock] before calling the backend.
-// [StreamCompletion.More] is
-// route-liveness evidence: when it is true, [SubscriptionLoop.Poll] emits a
-// non-final [StreamEvent] and keeps the route live; when it is false, Poll emits
-// a final event and retires the route. [StreamCompletion.HasValue] and
-// [StreamCompletion.EventErr] describe payload evidence at that boundary and
-// are independent of More, so an empty live boundary and a payload error on a
-// still-live route are both representable without collapsing them into
-// terminal success or failure. Poll-level [code.hybscloud.com/iox.ErrWouldBlock]
-// leaves route state unchanged. A [SubscriptionBackend] must not return ready stream
-// completions together with a non-nil poll-level error; payload errors belong in
-// [StreamCompletion.EventErr]. Stale completions for already retired routes are
-// ignored.
+// # Repeated events
 //
-// [CompletionMemory] supplies the [Completion] slice that a [Loop] passes to
-// [Backend.Poll]. [NewLoop] requires positive computation capacity, separately
-// from completion-batch size. With functional options, [WithMemory] installs
-// a custom provider, [WithMaxCompletions] caps the visible slice length,
-// [HeapMemory] is the default, and [BoundedMemory] provides a single bounded
-// pool of default-sized 512 KiB slabs. [Loop.Drain] releases that slice exactly
-// once through [CompletionMemory.Release]. Custom providers must hand each live
-// loop an exclusive non-overlapping slab and may treat Release as ownership
-// transfer back to the provider.
+// [SubscriptionLoop] starts a route through a [SubscriptionBackend].
+// Each [RouteID] pairs a token with its originating generation.
+// The More field of [StreamCompletion] keeps the route live independently
+// of the value and payload error. A final [StreamEvent] retires it. After a
+// successful [SubscriptionLoop.Cancel], keep polling for that final event.
 //
-// # Error Handling
+// # Ownership
 //
-// [ExecError]/[ExecErrorExpr]/[StepError]/[AdvanceError] combine [Dispatcher]
-// with `kont` Error effects. Error operations run before dispatcher
-// operations. Results are [code.hybscloud.com/kont.Either]: Right on success,
-// Left on Throw.
+// Give each loop one owner. Pass the loop by pointer, serialize all access
+// including status reads, and defer state changes until callbacks return.
+// Copy borrowed results before the next Poll, Run or Drain. Stream events
+// expire at the next Poll or Drain. Run returns a caller-owned slice.
+// Referenced payloads follow the backend's own lifetime rules.
 //
-// # Stepping behavior
-//
-// Each [AdvanceSuspension] call handles exactly one suspended operation. If
-// resuming that operation produces another suspension, the caller receives it
-// back and decides how to continue.
-//
-// A session owner can track readiness and permission with
-// [code.hybscloud.com/tempo.Both] and pass the view from
-// [code.hybscloud.com/cove.CheckSuspension] directly to [AdvanceSuspension].
-// A writable notice permits an attempt. Peer permission must hold through
-// dispatch and resumption. Recheck both before retrying a blocked write.
-// [Loop.Poll] resumes admitted suspensions internally. Use [Loop.SubmitSuspension]
-// when the binding can guarantee any required conditions at delivery.
-//
-// [AdvanceSuspension] resumes on [code.hybscloud.com/iox.ErrMore] using the
-// dispatcher's valid reply while the interaction remains live. It returns the
-// original suspension unchanged on [code.hybscloud.com/iox.ErrWouldBlock] or
-// ordinary failure.
-//
-// [Loop.Submit] calls [code.hybscloud.com/kont.Step] and [Loop.SubmitExpr]
-// calls [code.hybscloud.com/kont.StepExpr]. Once the backend accepts an
-// operation, its token identifies the pending suspension.
-//
-// [Loop] and [SubscriptionLoop] each have one owner. Serialize all access,
-// including Ready, Pending and Failed. Share the constructed loop by pointer
-// and call state-changing methods only after the current callback returns.
-// The provisioned token index uses fixed bucket chains. Admission reserves before
-// program evaluation; backend refusal retains the reached suspension. Poll
-// accounts the full batch before resuming. Successors enter later offer rounds.
-// [Loop.Ready] distinguishes fresh work from deferred retries. Native custody
-// remains with the backend binding even after local disposal.
-//
-// [Loop.Poll] results are borrowed until the next Poll, Run or Drain;
-// [SubscriptionLoop.Poll] events until the next Poll or Drain. Copy any values
-// that must survive that boundary. The runners clear expired references; this
-// does not dispose native resources. [Loop.Run]'s collector is caller-owned.
-//
-// # Execution styles
-//
-// Blocking execution, manual stepping and backend-driven execution have different
-// scheduling contracts. Equivalence requires matching operation, ownership,
-// scheduling and failure premises; determinism alone does not supply them.
+// [HeapMemory] supplies the default completion buffer. [WithMemory] selects
+// a [CompletionMemory] provider such as [BoundedMemory]. Call [Loop.Drain]
+// even after completion or failure to return the buffer. [SubscriptionLoop.Drain]
+// requests outstanding cancellations and retires local routes. The binding
+// remains responsible for native requests, storage and undelivered resources
+// until their own release conditions hold.
 package takt
