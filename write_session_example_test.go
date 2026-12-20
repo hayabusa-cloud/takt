@@ -72,6 +72,24 @@ func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
 	return len(text), nil
 }
 
+// The caller keeps the pending write. The dispatcher remembers how many
+// bytes it has already accepted for that write.
+func ExampleAdvance_partialWrite() {
+	buf := &sendBuffer{data: make([]byte, 0, 2)}
+	_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+
+	_, next, err := takt.Advance(buf, pending)
+	fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
+
+	// The transport drains "pi" and signals that space is available.
+	buf.data = buf.data[:0]
+	n, next, err := takt.Advance(buf, next)
+	fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
+	// Output:
+	// "pi" blocked=true same=true
+	// "ng" total=4 done=true err=<nil>
+}
+
 // One owner processes events for this write and performs each dispatch inline.
 type writeSession struct {
 	route   takt.RouteID

@@ -1,3 +1,5 @@
+# takt
+
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/takt.svg)](https://pkg.go.dev/code.hybscloud.com/takt)
 [![Benchmarks](https://github.com/hayabusa-cloud/takt/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/takt/actions/workflows/benchmarks.yml)
 [![Coverage Status](https://codecov.io/gh/hayabusa-cloud/takt/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/takt)
@@ -5,25 +7,15 @@
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-# takt
-
-An abstract completion-driven dispatch engine for non-blocking I/O stacks.
+Direct dispatch and completion-driven execution for Go.
 
 ## Overview
 
-In the proactor model, a backend accepts I/O requests and reports completions asynchronously. When a completion matches an outstanding request and supplies a valid reply, such as the number of bytes written, the loop resumes the waiting computation.
+Package takt is a Go library for running [kont](https://code.hybscloud.com/kont) computations whose operations can return a reply immediately or finish later.
 
-`takt` provides this execution model as an abstract layer over the [kont](https://code.hybscloud.com/kont) effect system. A `Dispatcher` evaluates one algebraic effect at a time. `Advance` interprets its result according to the [iox](https://code.hybscloud.com/iox) outcome algebra. A `Backend` submits operations to an asynchronous engine, for example `io_uring`, and polls for completions. `Loop` submits operations to the backend, polls it, correlates completions by token, and resumes suspended continuations.
+Suppose a writer accepts only `"pi"` from `"ping"` before its buffer fills. Starting the write over would send the first two bytes twice. A *suspension* holds the pending operation and the rest of the computation. The caller keeps the suspension. The dispatcher that performs the write remembers how many bytes it accepted. When space becomes available, the next attempt writes `"ng"` and the computation receives one reply for all four bytes.
 
-Programs have two representations: `kont.Eff` uses closures for composition; `kont.Expr` exposes frames for stepping. `Reify` and `Reflect` connect them. Allocation and execution costs depend on the program and realization; neither representation alone guarantees a cheaper hot path.
-
-The event loop tracks one pending suspension per live token. When `Backend.Submit` accepts an operation, its token must be unique among submissions still live in the loop.
-
-For stream or multishot-style integrations, `SubscriptionLoop` provides a separate abstract route runner. It tracks `Subscription` handles by `RouteID` (`Token` plus generation), polls `StreamCompletion` values, emits `StreamEvent` observations, and keeps `More` as route-liveness evidence independent of payload value or payload error. This keeps generic `Loop` affine and one-shot while still giving concrete runtimes a principled place to represent same-operation successor observations.
-
-## Composition Boundary
-
-`takt` owns execution movement, not context meaning or outcome vocabulary. `iox` classifies `nil`, `ErrWouldBlock`, `ErrMore`, and failure; `kont` owns the suspension/resumption carrier; `cove` may wrap a suspension with explicit context through `SuspensionView`; `takt` advances any value that satisfies `SuspensionLike` without interpreting that context.
+The same idea works when several requests finish out of order. A `Loop` uses a token to match each reply to the computation waiting for it. For a single request that produces a series of events, a `SubscriptionLoop` keeps the subscription active until the final event.
 
 ## Installation
 
@@ -31,284 +23,265 @@ For stream or multishot-style integrations, `SubscriptionLoop` provides a separa
 go get code.hybscloud.com/takt
 ```
 
-Requires Go 1.27 or later.
+The package requires Go 1.27 or later. The examples use `fmt`, `code.hybscloud.com/iox`, `code.hybscloud.com/kont` and `code.hybscloud.com/takt`.
 
-## Outcome Classification
+## Stepping
 
-Each dispatched operation yields an `iox` outcome. `Dispatcher.Dispatch` reports that outcome as `(value, error)`; blocking runners and the stepping API interpret it as follows:
-
-| Outcome | Meaning | Dispatcher return | Blocking / stepping behavior |
-|---------|---------|-------------------|------------------------------|
-| `nil` | valid reply | `(value, nil)` | resume |
-| `ErrMore` | valid reply; interaction stays live | `(value, ErrMore)` | resume; stepping returns `ErrMore` |
-| `ErrWouldBlock` | no reply now; retry later | `(nil, ErrWouldBlock)` | blocking waits; stepping returns the suspension |
-| other | infrastructure failure | `(nil, error)` | blocking panics; stepping returns the error |
-
-The table describes the Dispatcher reply contract. `iox` control alone does not measure transferred bytes or establish resource release; partial work must remain with the dispatcher when it returns WouldBlock.
-
-Dispatch follows `iox.Classify`, including wrapped errors. An error matching both `ErrWouldBlock` and `ErrMore` is WouldBlock: retain the suspension and retry later.
-
-## Usage
-
-### Dispatcher
-
-A `Dispatcher` maps each algebraic effect to a concrete I/O operation and returns the result together with an `iox` outcome.
+A `Dispatcher` attempts one operation per call. In this [in-memory writer](write_session_example_test.go#L52), `kont.Phantom[int]` declares the reply type. The buffer handles one pending write at a time, so a single offset marks the next byte to write.
 
 ```go
-type myDispatcher struct{ /* ... */ }
+type writeMessage struct {
+	kont.Phantom[int]
+	text string
+}
 
-func (d *myDispatcher) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	// dispatch op; return (value, nil), (value, iox.ErrMore), or (nil, iox.ErrWouldBlock)
+type sendBuffer struct {
+	data   []byte
+	offset int
+}
+
+func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
+	text := op.(writeMessage).text
+	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
+	b.data = append(b.data, text[b.offset:b.offset+n]...)
+	b.offset += n
+	if b.offset < len(text) {
+		return nil, iox.ErrWouldBlock
+	}
+	b.offset = 0
+	return len(text), nil
 }
 ```
 
-### Blocking Evaluation
-
-`Exec` and `ExecExpr` run a computation to completion, synchronously waiting when the dispatcher yields `iox.ErrWouldBlock`.
+Call `Step` on a `kont.Expr` to run it until it returns a result or suspends. Each `Advance` calls the dispatcher once. Here the buffer holds two bytes. Clearing it between calls simulates the transport draining those bytes.
 
 ```go
-result := takt.Exec(d, computation) // kont.Eff
+buf := &sendBuffer{data: make([]byte, 0, 2)}
+_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+
+_, next, err := takt.Advance(buf, pending)
+fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
+
+buf.data = buf.data[:0]
+n, next, err := takt.Advance(buf, next)
+fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 ```
 
-```go
-result := takt.ExecExpr(d, exprComputation) // kont.Expr
+```text
+"pi" blocked=true same=true
+"ng" total=4 done=true err=<nil>
 ```
 
-### Stepping
+The first call returns the original suspension. The second call consumes it and returns a nil successor. **Use the result when the successor is nil.** Even a successful dispatch can leave another operation pending, as in the [two additions](example_test.go#L27). Keep the pointer to any pending suspension and call `Discard` if you abandon it.
 
-`Step` evaluates an expression until it returns a value or suspends on an operation. `Advance` dispatches that operation directly. If the dispatcher writes some bytes before returning `iox.ErrWouldBlock`, it keeps the byte offset and the caller retains the same suspension for retry.
+### Dispatch outcomes
 
-The manual stepping outcome law is explicit: if `d.Dispatch(susp.Op())` returns `nil` or `iox.ErrMore`, `Advance` resumes the suspension with the returned value and returns the next suspension plus the original error; if it returns `iox.ErrWouldBlock` or an ordinary failure, `Advance` returns the zero result, the original suspension, and that error. `ErrMore` is therefore a progress signal in manual stepping, while completion-level `ErrMore` remains unsupported by generic `Loop` because the backend operation is still live.
+[iox](https://code.hybscloud.com/iox) classifies the error from `Dispatch`. `Advance` returns that error unchanged. Classification recognizes wrapped errors and gives `ErrWouldBlock` precedence when both signals match.
+
+| Dispatch error | `Advance` or `AdvanceSuspension` | `Exec` or `ExecExpr` |
+|---|---|---|
+| `nil` | Resume once with the reply | Resume |
+| `iox.ErrMore` | Resume once while the interaction stays live | Resume |
+| `iox.ErrWouldBlock` | Keep the same suspension for retry | Wait with adaptive backoff and retry |
+| Other error | Keep the same suspension for recovery or disposal | Panic |
+
+The dispatcher retains partial progress whenever it cannot deliver a reply. An operation can also report a failure as part of a valid reply, such as a byte count paired with a write error.
+
+### Permission to retry
+
+A writable socket allows a write attempt. The peer may have revoked permission in the meantime. The [guarded write](write_session_example_test.go#L133) uses [tempo](https://code.hybscloud.com/tempo) to track both conditions and [cove](https://code.hybscloud.com/cove) to check them before each attempt.
+
+| Event | Action | Bytes in the buffer |
+|---|---|---|
+| Permission granted and socket writable | `AdvanceSuspension` attempts the write and returns `iox.ErrWouldBlock` | `"pi"` |
+| Permission revoked, buffer drained, socket writable again | Keep the original suspension when `CheckSuspension` returns false | `""` |
+| Permission restored | Advance the checked view and use the result when `next.Suspension == nil` | `"ng"` |
+
+Keep the checked conditions valid through dispatch and resumption. After a blocked attempt, check again with the latest observation.
+
+## Blocking evaluation
+
+When the caller can wait, `Exec` runs a closure-based `kont.Eff` and `ExecExpr` runs a `kont.Expr` with explicit frames. Here the buffer has room for both writes. A full buffer would need another way to make space while the caller waits.
 
 ```go
-result, susp := takt.Step[int](exprComputation)
-var err error
-if susp != nil {
-	result, susp, err = takt.Advance(d, susp)
-}
-// result is final only when susp == nil. Otherwise retain susp and handle err before the next advance.
+buf := &sendBuffer{data: make([]byte, 0, 4)}
+fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(string(buf.data))
 ```
 
-If permission for a pending operation can be revoked, call `cove.CheckSuspension` with current context. If the check fails, keep the original suspension. If it succeeds, pass the view to `AdvanceSuspension` and keep permission valid through the call. After `iox.ErrWouldBlock`, recheck on the next relevant event. [Guarded write example](write_session_example_test.go)
-
-### Error Handling
-
-On a matching `Throw`, `AdvanceError` discards the pending suspension and returns `Left(e)`.
-
-```go
-either := takt.ExecError[string](d, computation)
-// Right on success, Left on Throw
-
-either, susp := takt.StepError[string, int](exprComputation)
-var err error
-if susp != nil {
-	either, susp, err = takt.AdvanceError[string](d, susp)
-}
-// either is final only when susp == nil. Retain the suspension on WouldBlock or infrastructure failure.
+```text
+2
+2
+ping
 ```
 
-For a checked, pending `cove.SuspensionView[C, kont.Either[E, A]]`, use `either, view.Suspension, err = takt.AdvanceError(d, view.Suspension)`. When `view.Suspension == nil`, `either` is final and `view.Ctx` is still available.
+`Reify` runs an `Eff` up to its first return or operation and produces an `Expr`. `Reflect` converts an `Expr` to an `Eff`. A pending reified expression, its copies and its reflection share one invocation. For a reusable program, call Reify again for each run.
 
-### Event Loop
+### Application errors
 
-A `Loop` drives computations through a `Backend`. It submits operations, polls for completions, correlates them by `Token`, and resumes suspended continuations. `NewLoop` accepts functional `Option`s. `WithMaxCompletions(n)` panics when `n <= 0` with `takt: WithMaxCompletions requires n > 0`; `WithMemory(nil)` panics with `takt: WithMemory requires a non-nil CompletionMemory`.
-
-`NewLoop` and `NewSubscriptionLoop` require positive capacity. `Loop.Submit` and `SubmitExpr` reserve before evaluating; their success admits work locally, and `Poll` offers it to the backend. A pure program can finish immediately: check the returned `done` flag and value. Local capacity refusal executes no prefix; `SubmitSuspension` transfers ownership only on success. `Ready` distinguishes fresh work from deferred retries. `WithMaxCompletions` bounds offers, observations, and resumptions in separate phases. See the [execution contract](docs/execution.md) and [proof scope](proofs/README.md).
-
-`Backend.Poll([]Completion) (int, error)` reports both the number of ready completions and any infrastructure poll failure; a backend must not return ready completions together with a non-nil poll-level error. `Loop` treats `iox.ErrWouldBlock` returned by `Poll` as an idle tick rather than a terminal error.
-
-On a successful or ordinary-failure completion, `Loop` resumes with `Completion.ResumeValue()`, including any operation error in that reply. Ordinary backends populate `Value`; fixed non-pointer payloads can use `NewInlineCompletion` and a `CompletionDecoder` to delay boxing until resumption. Reading `Value` directly does not decode inline payloads; decoding may allocate.
-
-`Loop` and `SubscriptionLoop` require serialized access, including observation methods such as `Ready`, `Pending`, and `Failed`. Callbacks must not reenter state-changing methods. Do not copy a constructed loop.
-
-`Backend.Submit` must return a token that is unique among all submissions still live in the loop. Tokens are correlation keys, not sequence numbers; a concrete backend may use a kernel `user_data` value directly. If a backend reuses a live token, the loop records `ErrLiveTokenReuse`, drains every pending suspension exactly once, and every subsequent `SubmitExpr` / `Submit` / `Poll` / `Run` call returns that fatal error.
-
-A completion carrying `iox.ErrWouldBlock` defers the same suspension to a later round, provided the old submission retired with no reply or hidden partial progress. Completion-level `iox.ErrMore` records `ErrUnsupportedMultishot`: that backend interaction remains live and needs a subscription owner. The loop accounts the whole batch before resuming. Earlier stable replies may still complete; successors and remaining suspensions are discarded under the binding's abort contract. `Poll` returns completed prefix results first and reports the stored error on a later call; `Run` returns collected results together with the error.
-
-`Loop.Poll` results are borrowed until the next `Poll`, `Run`, or `Drain`; stream events until the next `Poll` or `Drain`. Copy values before retaining them. Expiration clears the runner's references, including obsolete event-buffer tails. Clearing is not resource disposal: native requests, descriptors, and buffer loans retain their own owners. Call `Loop.Drain` even after completion or failure to return its completion slab.
-
-`Loop.Failed()` reports the recorded fatal error (or `nil`). `Loop.Drain()` forces the loop into a disposed state, discards every pending suspension exactly once, and records `ErrDisposed` only if no fatal was previously set; it is idempotent and preserves the original fatal error when one already exists.
+`ExecError` and `ExecErrorExpr` handle matching error effects before calling the dispatcher. They return a `kont.Either` with `Right` for success or `Left` for a thrown error. For manual stepping, pair `StepError` with `AdvanceError`.
 
 ```go
-loop := takt.NewLoop[*myBackend, int](backend, 128, takt.WithMaxCompletions(64))
+buf := &sendBuffer{}
+program := kont.ExprThrowError[string, int]("denied")
+_, pending := takt.StepError[string](program)
+result, next, err := takt.AdvanceError[string](buf, pending)
+reason, ok := result.GetLeft()
+fmt.Println(reason, ok, next == nil, err)
+```
+
+```text
+denied true true <nil>
+```
+
+The throw ends the computation with `Left("denied")`. The dispatch error is nil because the writer never ran.
+
+## Event loop
+
+In the *Proactor* pattern, a backend accepts a request and reports its completion later. A `Loop` drives a `Backend` through `Submit` and `Poll`. The backend must support every operation it receives, including application error effects.
+
+Give `NewLoop` a positive capacity. `Loop.Submit` and `SubmitExpr` reserve a slot before running the program. A full loop returns `iox.ErrWouldBlock` without evaluating it. On success, `done` distinguishes an immediate result from a locally queued operation. To transfer an existing suspension, use `SubmitSuspension`. The caller retains it on any error.
+
+In this [example](example_test.go#L95), the loop has two slots and the [arithmetic backend](example_test.go#L15) can hold one reply. The snippet uses `add` and `queuedArithmetic` from that file. The first poll offers both additions. The backend accepts the first and refuses the second.
+
+```go
+backend := &queuedArithmetic{}
+loop := takt.NewLoop[*queuedArithmetic, int](backend, 2, takt.WithMaxCompletions(2))
 defer loop.Drain()
 
-result, done, err := loop.SubmitExpr(exprComputation)
-if err != nil {
-	return err
-}
-if done {
-	fmt.Println(result)
-} else {
-	results, err := loop.Run()
-	fmt.Println(results)
-	if err != nil {
-		return err
+for _, op := range []add{{a: 1, b: 2}, {a: 3, b: 4}} {
+	if _, _, err := loop.SubmitExpr(kont.ExprPerform(op)); err != nil {
+		panic(err)
 	}
 }
+third := kont.ExprReturn(9)
+_, _, err := loop.SubmitExpr(third)
+fmt.Println("full", iox.IsWouldBlock(err), "pending", loop.Pending())
+
+values, err := loop.Poll()
+fmt.Println(values, err, "pending", loop.Pending(), "ready", loop.Ready())
+
+value, done, err := loop.SubmitExpr(third)
+fmt.Println(value, err, "done", done)
+values, err = loop.Poll()
+fmt.Println(values, err, "pending", loop.Pending())
 ```
 
-### Stream / Subscription Runner
-
-`SubscriptionLoop` is the sibling runner for route-indexed stream observations. A `SubscriptionBackend` starts an operation with `Subscribe`, polls `StreamCompletion` values, and accepts `Cancel` requests for live routes. `Subscribe` returns `iox.ErrWouldBlock` before calling the backend when all route slots are in use. A `Subscription` belongs to the loop that issued it. When reusing a `Token`, the backend must use a new generation in the `RouteID` while an old handle or completion can still reach the loop.
-
-`StreamCompletion.More` means the same route remains live after the observation. `HasValue` and `EventErr` describe payload evidence at that boundary and are independent of `More`: a completion can report a value and more to come, no value and more to come, or a payload error while the route remains live. A completion with `More == false` emits a final `StreamEvent` and retires the route.
-
-`Subscribe` rejects the zero `RouteID` with `ErrInvalidRouteID` and live-route aliasing with `ErrLiveRouteReuse`; both conditions put the stream loop in a fatal state. Poll-level `iox.ErrWouldBlock` is an idle tick. A `SubscriptionBackend` must not return ready stream completions together with a non-nil poll-level error; payload errors belong in `StreamCompletion.EventErr`. Unknown or already retired route completions are stale observations and are ignored. `Cancel` requests route cancellation without retiring the route immediately; a terminal completion, `Drain`, or a fatal loop transition retires it.
-
-```go
-type myStreamBackend struct{ /* ... */ }
-
-func (b *myStreamBackend) Subscribe(op kont.Operation) (takt.RouteID, error) {
-	return takt.NewRouteID(tok, generation), nil
-}
-
-func (b *myStreamBackend) Poll(out []takt.StreamCompletion[int]) (int, error) {
-	// Fill out with route-indexed observations.
-	return n, nil
-}
-
-func (b *myStreamBackend) Cancel(id takt.RouteID) error {
-	// Request cancellation of the live route.
-	return nil
-}
-
-stream := takt.NewSubscriptionLoop[*myStreamBackend, int](
-	backend, 128,
-	takt.WithMaxStreamCompletions(64),
-)
-defer stream.Drain()
-
-sub, err := stream.Subscribe(op)
-if err != nil {
-	return err
-}
-events, err := stream.Poll()
-if err != nil {
-	return err
-}
-fmt.Println(sub.ID(), events)
+```text
+full true pending 2
+[3] <nil> pending 1 ready false
+9 <nil> done true
+[7] <nil> pending 0
 ```
 
-### Completion Memory
+The caller resubmits only the third program, which returns `9` immediately. The loop still owns the second addition even though `Ready()` is false. Collecting the first reply freed the backend’s slot, so the next poll can retry the addition and return `7`.
 
-`NewLoop` uses [`HeapMemory`](completion_memory.go) as the default completion-buffer provider. Pass [`BoundedMemory`](completion_memory.go) via [`WithMemory`](option.go) when completion buffers should come from a bounded steady-state pool of default-sized 512 KiB slabs; or supply a custom `CompletionMemory` implementation to control allocation strategy without widening the `Backend` or `Completion` contracts. Custom providers must return exclusive non-overlapping live slabs and may treat `Release` as ownership transfer back to the provider:
+### One poll
+
+Each `Poll` offers queued work to the backend and collects a batch of completions. It matches the entire batch before resuming computations in the order their replies arrived. `WithMaxCompletions(n)` limits offers, observations and resumptions separately. A successor keeps its slot and waits for a later poll.
+
+| Where `iox.ErrWouldBlock` occurs | What happens next |
+|---|---|
+| `Loop.Submit` or `SubmitExpr` | The caller may submit the untouched program when a slot opens. |
+| `Backend.Submit` | The backend accepted nothing. The loop keeps the operation for another poll. |
+| `Backend.Poll` | The batch is empty. The driver schedules another poll. |
+| Matched `Completion.Err` | The loop retries the operation. The old request must have retired without a reply or hidden partial progress. |
+
+`Pending()` counts unfinished computations. `Ready()` reports fresh work or replies awaiting delivery in a healthy loop. Before waiting, arrange a backend wake or a retry deadline. Use [`Run`](example_test.go#L70) to drive pending work with adaptive backoff and collect results in a caller-owned slice.
+
+### Completions and failures
+
+A `Token` must identify one live submission. The loop skips unknown tokens and fails with `ErrLiveTokenReuse` on a live duplicate. For success and ordinary operation failures, `Completion.ResumeValue()` supplies the reply, including any operation error. It reads `Value` or decodes the two non-pointer words passed to `NewInlineCompletion`. Decoding may allocate.
+
+If a matching completion carries `iox.ErrMore`, the loop records `ErrUnsupportedMultishot`. Earlier replies in the batch can still complete their computations. `Poll` returns completed results first and reports the stored error on its next call, or immediately if there are no results. `Run` returns collected results and the error together. See the [execution contract](docs/execution.md) for backend errors and disposal.
+
+## Subscriptions
+
+Use `SubscriptionLoop` when one request can yield several events. Set a positive route capacity and use `WithMaxStreamCompletions` to limit the batch size. A successful `Subscribe` means the backend accepted a route. At capacity, the loop returns `iox.ErrWouldBlock` before calling the backend.
+
+The [subscription example](subscription_example_test.go#L15) defines `readings` and `readingSource` to deliver one reading per poll. The first reading is zero. In this implementation, canceling before the next poll suppresses the second reading.
 
 ```go
-// Default: HeapMemory + default-sized completion slab.
-defaultLoop := takt.NewLoop[*myBackend, int](backend, 128)
-defer defaultLoop.Drain()
+source := &readingSource{}
+loop := takt.NewSubscriptionLoop[*readingSource, int](source, 1, takt.WithMaxStreamCompletions(1))
+defer loop.Drain()
 
-// Cap the per-poll completion slab length (the provider still chooses the slab shape; Loop trims the visible length back to this cap).
-cappedLoop := takt.NewLoop[*myBackend, int](backend, 128, takt.WithMaxCompletions(64))
-defer cappedLoop.Drain()
+sub, err := loop.Subscribe(readings{values: []int{0, 7}})
+if err != nil {
+	panic(err)
+}
+poll := func() {
+	events, err := loop.Poll()
+	if err != nil {
+		panic(err)
+	}
+	for _, event := range events {
+		if event.HasValue {
+			fmt.Println("reading", event.Value)
+		}
+		fmt.Println("final", event.Final, "error", event.EventErr)
+	}
+}
 
-// Share the same HeapMemory pointer between loops. Do not copy HeapMemory or BoundedMemory after first use.
-heap := &takt.HeapMemory{}
-loopA := takt.NewLoop[*myBackend, int](backendA, 128, takt.WithMemory(heap))
-defer loopA.Drain()
-loopB := takt.NewLoop[*myBackend, int](backendB, 128, takt.WithMemory(heap))
-defer loopB.Drain()
+poll()
+if err := loop.Cancel(sub); err != nil {
+	panic(err)
+}
+fmt.Println("pending after cancel", loop.Pending())
+poll()
+fmt.Println("pending after final event", loop.Pending())
+```
 
-// BoundedMemory: one bounded pool of default-sized 512 KiB slabs. WithPoolCapacity tunes that pool's capacity (rounded up to the next power of two by iobuf).
-bounded := takt.NewBoundedMemory(takt.WithPoolCapacity(4))
-boundedLoop := takt.NewLoop[*myBackend, int](
-	backend, 128,
-	takt.WithMemory(bounded),
+```text
+reading 0
+final false error <nil>
+pending after cancel 1
+final true error <nil>
+pending after final event 0
+```
+
+`HasValue` distinguishes zero from an absent reading. `EventErr` reports a payload error independently. `StreamCompletion.More` keeps the route live, and `Final` marks its last event. After `Cancel` succeeds, keep polling for the final event. Other backends may still deliver values during cancellation.
+
+Use the handle only with its issuing loop. A `RouteID` combines a token and a generation. Each event must carry the generation assigned at submission so a delayed event cannot retire a newer subscription. See [route identity and cancellation](docs/execution.md#subscriptions).
+
+## Ownership and storage
+
+Pass each loop by pointer and serialize all calls, including status reads. Callbacks may read status. Wait for them to return before changing loop state.
+
+| Returned slice | Lifetime |
+|---|---|
+| `Loop.Poll` results | Until the next `Poll`, `Run` or `Drain` |
+| `SubscriptionLoop.Poll` events | Until the next `Poll` or `Drain` |
+| `Loop.Run` results | Owned by the caller |
+
+Copy entries you need to keep. Referenced buffers have their own lifetimes. Call `Drain` even after failure. It releases local resources and preserves the first fatal error in `Failed()`. The backend binding must still settle native requests and release their storage even when `Pending() == 0`.
+
+### Completion memory
+
+`NewLoop` defaults to `HeapMemory`. Use `WithMemory` to share a provider by pointer or install a custom `CompletionMemory`. This loop allows 128 unfinished computations, limits each poll phase to 64 entries and uses a pool of four buffers.
+
+```go
+pool := takt.NewBoundedMemory(takt.WithPoolCapacity(4))
+loop := takt.NewLoop[*queuedArithmetic, int](
+	&queuedArithmetic{}, 128,
+	takt.WithMemory(pool),
 	takt.WithMaxCompletions(64),
 )
-defer boundedLoop.Drain()
+defer loop.Drain()
 ```
 
-`BoundedMemory` bounds retained pooled storage, not total live memory. An exhausted pool allocates an extra default-sized slab; oversized requests allocate exact-size slabs. `Release` does not retain those overflow slabs. Call `Drain` on every loop to return its storage, even after completion or failure; native resource settlement remains the binding's responsibility.
+`BoundedMemory` limits how many default buffers it retains. Each has a 512 KiB budget. The provider can allocate additional storage if the pool is empty or a request exceeds that budget. Each live loop needs an exclusive buffer. See [storage requirements](docs/execution.md#completion-storage-and-native-resources) and [performance](docs/performance.md).
 
-## API Overview
+## Running the examples
 
-### Dispatch
+Run the examples from the module root to check their output.
 
-- `Dispatcher[D Dispatcher[D]]`: non-blocking dispatch interface
-- `Exec[D, R](d D, m kont.Eff[R]) R`: blocking evaluation of `kont.Eff`
-- `ExecExpr[D, R](d D, m kont.Expr[R]) R`: blocking evaluation of `kont.Expr`
+```bash
+GOWORK=off go test -run '^Example' -v .
+```
 
-### Stepping
-
-- `SuspensionLike[S, R]`: resumable interface (`Op` + `Resume`), implemented by `cove.SuspensionView`
-- `Step[R](m kont.Expr[R]) (R, *kont.Suspension[R])`: evaluate until the first suspension
-- `AdvanceSuspension[D, S, R](d D, susp S) (R, S, error)`: dispatch one operation through any `SuspensionLike` value
-- `Advance[D, R](d D, susp *kont.Suspension[R]) (R, *kont.Suspension[R], error)`: dispatch one operation
-
-### Error Handling
-
-- `ExecError[E, D, R](d D, m kont.Eff[R]) kont.Either[E, R]`: blocking evaluation with errors
-- `ExecErrorExpr[E, D, R](d D, m kont.Expr[R]) kont.Either[E, R]`: error-aware evaluation of `kont.Expr`
-- `StepError[E, R](m kont.Expr[R]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]])`: stepping with errors
-- `AdvanceError[E, D, R](d D, susp *kont.Suspension[kont.Either[E, R]]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]], error)`: advance one step with errors
-
-### Backend and Event Loop
-
-- `Backend[B Backend[B]]`: asynchronous submit/poll interface
-- `CompletionMemory`: loop-local completion-buffer provider
-- `HeapMemory`: default implementation (`sync.Pool`-backed typed slabs of the default size)
-- `BoundedMemory`: iobuf-backed implementation with a single bounded pool of default-sized 512 KiB slabs
-- `Option`: functional options for `NewLoop` (`WithMemory`, `WithMaxCompletions`)
-- `CompletionBufOption`: functional options for `CompletionMemory.CompletionBuf` (`WithSize`)
-- `BoundedMemoryOption`: functional options for `NewBoundedMemory` (`WithPoolCapacity`)
-- `Token`: submission-completion correlation (`uint64`)
-- `Completion`: token, outcome and direct or inline reply payload
-- `Completion.ResumeValue() kont.Resumed`: obtain the reply from either representation
-- `CompletionDecoder`: decode two non-pointer words at resumption
-- `NewInlineCompletion(token Token, word0, word1 uint64, decoder CompletionDecoder, err error) Completion`: construct an inline completion
-- `NewLoop[B, R](b B, capacity int, opts ...Option) *Loop[B, R]`: create an event loop (default `HeapMemory`, default-sized slab)
-- `(*Loop[B, R]).SubmitExpr(m kont.Expr[R]) (R, bool, error)`: reserved evaluation; immediate result or queued suspension
-- `(*Loop[B, R]).Submit(m kont.Eff[R]) (R, bool, error)` reserves a slot before calling `kont.Step(m)`, then returns the result or queues the suspension.
-- `(*Loop[B, R]).Poll() ([]R, error)`: poll and dispatch completions
-- `(*Loop[B, R]).Run() ([]R, error)`: drive all to completion
-- `(*Loop[B, R]).SubmitSuspension(s *kont.Suspension[R]) error`
-- `(*Loop[B, R]).Ready() bool`
-- `(*Loop[B, R]).Pending() int`: local computation lineages, including deferred retries
-- `(*Loop[B, R]).Failed() error`: terminal fatal error, or nil
-- `(*Loop[B, R]).Drain() int`: discard pending suspensions and dispose the loop
-- `ErrLiveTokenReuse`: backend reused a token that was still live in the loop
-- `ErrUnsupportedMultishot`: multishot completion is unsupported by generic `Loop`
-- `ErrDisposed`: loop has been disposed via `Drain`
-
-### Stream Routes
-
-- `RouteID`: stream route identity (`Token` plus generation)
-- `NewRouteID(token Token, generation uint64) RouteID`: construct a route identifier for stream backends
-- `RouteID.Token() Token`: token component
-- `RouteID.Generation() uint64`: generation component
-- `RouteID.IsZero() bool`: reserved invalid-route test
-- `Subscription[A]`: opaque stream route identity
-- `Subscription[A].ID() RouteID`: route identity carried by the handle
-- `Subscription[A].IsZero() bool`: zero-handle test; does not query route liveness
-- `StreamCompletion[A]`: `{ID, Value, HasValue, EventErr, More}`
-- `StreamCompletion[A].RouteOutcome() iox.Outcome`: projection to `iox` outcome vocabulary
-- `StreamEvent[A]`: `{Subscription, Value, HasValue, Final, EventErr}`
-- `SubscriptionBackend[B, A]`: abstract stream backend interface (`Subscribe`, `Poll`, `Cancel`)
-- `SubscriptionOption`: functional options for `NewSubscriptionLoop`
-- `WithMaxStreamCompletions(n)`: cap the per-poll stream completion buffer
-- `NewSubscriptionLoop[B, A](b B, capacity int, opts ...SubscriptionOption) *SubscriptionLoop[B, A]`: create a stream runner
-- `(*SubscriptionLoop[B, A]).Subscribe(op kont.Operation) (Subscription[A], error)`: start a route-producing operation
-- `(*SubscriptionLoop[B, A]).Poll() ([]StreamEvent[A], error)`: poll route-indexed events
-- `(*SubscriptionLoop[B, A]).Cancel(sub Subscription[A]) error`: request route cancellation
-- `(*SubscriptionLoop[B, A]).Pending() int`: count live stream routes
-- `(*SubscriptionLoop[B, A]).Failed() error`: terminal fatal error, or nil
-- `(*SubscriptionLoop[B, A]).Drain() int`: cancel or retire owned routes and dispose the stream loop
-- `ErrLiveRouteReuse`: backend reused a route that was still live
-- `ErrInvalidRouteID`: backend returned the reserved zero `RouteID`
-- `ErrUnknownSubscription`: subscription handle is not live in the stream loop
-
-### Bridge
-
-- `Reify[A](kont.Eff[A]) kont.Expr[A]`: Cont → Expr
-- `Reflect[A](kont.Expr[A]) kont.Eff[A]`: Expr → Eff
-
-## Practical Recipes
-
-Use a `Backend` with `Loop`, or a `Dispatcher` with `Exec` and `Advance`. They are separate execution paths; a Loop does not invoke a Dispatcher automatically. `ExecError` and `AdvanceError` interpret application error effects explicitly. A raw Loop needs a backend/interpreter that handles every admitted operation, including any error effects. [Runnable examples](example_test.go) demonstrate successor handling, immediate results, and deferred backend admission.
-
-[Verification](docs/verification.md) includes the installed-tool check command and proof scope. The [performance guide](docs/performance.md) covers locality, scheduling, backoff, typed dispatch and repeatable benchmarks.
+[API reference](https://pkg.go.dev/code.hybscloud.com/takt) · [Verification](docs/verification.md)
 
 ## References
 

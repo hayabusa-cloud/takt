@@ -1,3 +1,5 @@
+# takt
+
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/takt.svg)](https://pkg.go.dev/code.hybscloud.com/takt)
 [![Benchmarks](https://github.com/hayabusa-cloud/takt/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/takt/actions/workflows/benchmarks.yml)
 [![Coverage Status](https://codecov.io/gh/hayabusa-cloud/takt/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/takt)
@@ -5,25 +7,15 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
-# takt
-
-Moteur de dispatch abstrait, piloté par les événements de complétion, pour les piles d'E/S non bloquantes.
+Exécution directe ou pilotée par les notifications de fin d’opération en Go.
 
 ## Présentation
 
-Dans le modèle proactor, un backend accepte les requêtes d'E/S et en signale la complétion de façon asynchrone. Lorsqu'une complétion correspond à une requête en cours et fournit une réponse valide, par exemple le nombre d'octets écrits, la boucle reprend le calcul en attente.
+Le paquet takt est une bibliothèque Go qui exécute des calculs [kont](https://code.hybscloud.com/kont) dont les opérations peuvent répondre immédiatement ou se terminer plus tard.
 
-`takt` fournit ce modèle d'exécution comme une couche abstraite au-dessus du système d'effets [kont](https://code.hybscloud.com/kont). Un `Dispatcher` évalue un effet algébrique à la fois. `Advance` interprète le résultat selon l'algèbre de résultats [iox](https://code.hybscloud.com/iox). Un `Backend` soumet les opérations à un moteur asynchrone, par exemple `io_uring`, et sonde les complétions. `Loop` soumet les opérations au backend, le sonde, corrèle les complétions par jeton et reprend les continuations suspendues.
+Supposons qu’en écrivant `"ping"`, seuls les deux premiers octets, `"pi"`, tiennent dans le tampon. Reprendre l’écriture depuis le début enverrait ces deux octets deux fois. Une *suspension* conserve l’opération en attente et la suite du calcul. L’appelant garde cette suspension et le répartiteur mémorise le nombre d’octets acceptés. Dès que de la place se libère, la tentative suivante écrit `"ng"` et le calcul reçoit une seule réponse pour les quatre octets.
 
-Les programmes ont deux représentations : `kont.Eff` utilise des fermetures pour la composition, et `kont.Expr` expose des frames pour avancer par étapes. `Reify` et `Reflect` les relient. Les coûts d'allocation et d'exécution dépendent du programme et de sa réalisation ; aucune représentation ne garantit à elle seule un chemin critique moins coûteux.
-
-La boucle d'événements associe une suspension en attente à chaque jeton actif. Lorsque `Backend.Submit` accepte une opération, son jeton doit être unique parmi les soumissions encore actives dans la boucle.
-
-Pour les intégrations de type stream ou multishot, `SubscriptionLoop` fournit un exécuteur abstrait de routes séparé. Il suit les valeurs `Subscription` par `RouteID` (`Token` plus génération), sonde les valeurs `StreamCompletion`, émet des observations `StreamEvent` et conserve `More` comme preuve de vie de route indépendante de la valeur de charge utile ou de l'erreur de charge utile. Le `Loop` générique reste ainsi affine et one-shot, tandis que les environnements d'exécution concrets disposent d'un endroit explicite pour représenter les observations successeures de la même opération.
-
-## Limite de composition
-
-`takt` possède le mouvement d'exécution, pas le sens du contexte ni le vocabulaire des résultats. `iox` classe `nil`, `ErrWouldBlock`, `ErrMore` et les échecs ; `kont` possède le porteur de suspension/reprise ; `cove` peut envelopper une suspension avec un contexte explicite via `SuspensionView` ; `takt` avance toute valeur qui satisfait `SuspensionLike` sans interpréter ce contexte.
+Le même principe s’applique lorsque plusieurs requêtes se terminent dans le désordre. Une boucle `Loop` utilise un jeton pour associer chaque réponse au calcul qui l’attend. Lorsqu’une seule requête produit une série d’événements, `SubscriptionLoop` maintient l’abonnement actif jusqu’au dernier événement.
 
 ## Installation
 
@@ -31,286 +23,265 @@ Pour les intégrations de type stream ou multishot, `SubscriptionLoop` fournit u
 go get code.hybscloud.com/takt
 ```
 
-Nécessite Go 1.27+.
+Go 1.27 ou une version ultérieure est nécessaire. Les exemples utilisent `fmt`, `code.hybscloud.com/iox`, `code.hybscloud.com/kont` et `code.hybscloud.com/takt`.
 
-## Classification des résultats
+## Exécution pas à pas
 
-Chaque opération dispatchée renvoie un résultat `iox`. `Dispatcher.Dispatch` rapporte ce résultat sous la forme `(value, error)` ; les exécuteurs bloquants et l'API de stepping l'interprètent ainsi :
-
-| Résultat        | Signification                 | Retour Dispatcher       | Comportement bloquant/stepping                       |
-|-----------------|-------------------------------|-------------------------|------------------------------------------------------|
-| `nil`           | réponse valide | `(value, nil)`          | reprend                                              |
-| `ErrMore`       | réponse valide ; interaction active | `(value, ErrMore)`      | reprend ; le stepping renvoie `ErrMore`              |
-| `ErrWouldBlock` | pas de réponse ; réessayer plus tard | `(nil, ErrWouldBlock)`  | le bloquant attend ; le stepping renvoie la suspension |
-| autre           | échec d'infrastructure        | `(nil, error)`          | le bloquant panique ; le stepping renvoie l'erreur   |
-
-Le tableau décrit le contrat de réponse de Dispatcher. Le contrôle `iox` ne mesure pas les octets transférés et ne prouve pas la libération des ressources ; le dispatcher conserve le travail partiel lorsqu'il renvoie WouldBlock.
-
-La répartition suit `iox.Classify`, y compris pour les erreurs enveloppées. Une erreur correspondant à la fois à `ErrWouldBlock` et à `ErrMore` est classée WouldBlock : la suspension est conservée pour une nouvelle tentative ultérieure.
-
-## Utilisation
-
-### Dispatcher
-
-Un `Dispatcher` associe chaque effet algébrique à une opération d'E/S concrète et renvoie le résultat accompagné de son état `iox`.
+Un répartiteur `Dispatcher` tente d’exécuter une opération par appel. Dans cet [exemple d’écriture en mémoire](write_session_example_test.go#L52), `kont.Phantom[int]` déclare le type de la réponse. Le tampon ne traite qu’une écriture à la fois. Il suffit donc de mémoriser la position du premier octet qui reste à écrire.
 
 ```go
-type myDispatcher struct{ /* ... */ }
+type writeMessage struct {
+	kont.Phantom[int]
+	text string
+}
 
-func (d *myDispatcher) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	// dispatcher op ; renvoyer (value, nil), (value, iox.ErrMore) ou (nil, iox.ErrWouldBlock)
+type sendBuffer struct {
+	data   []byte
+	offset int
+}
+
+func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
+	text := op.(writeMessage).text
+	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
+	b.data = append(b.data, text[b.offset:b.offset+n]...)
+	b.offset += n
+	if b.offset < len(text) {
+		return nil, iox.ErrWouldBlock
+	}
+	b.offset = 0
+	return len(text), nil
 }
 ```
 
-### Évaluation bloquante
-
-`Exec` et `ExecExpr` exécutent un calcul jusqu'à complétion en attendant de manière synchrone lorsque le dispatcher renvoie `iox.ErrWouldBlock`.
+Un appel à `Step` sur une expression `kont.Expr` fait avancer le calcul jusqu’à ce qu’il renvoie un résultat ou se suspende. Chaque appel à `Advance` sollicite le répartiteur une fois. Ici, le tampon peut contenir deux octets. Le vider entre les appels simule le passage de ces octets à la couche de transport.
 
 ```go
-result := takt.Exec(d, computation) // kont.Eff
+buf := &sendBuffer{data: make([]byte, 0, 2)}
+_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+
+_, next, err := takt.Advance(buf, pending)
+fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
+
+buf.data = buf.data[:0]
+n, next, err := takt.Advance(buf, next)
+fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 ```
 
-```go
-result := takt.ExecExpr(d, exprComputation) // kont.Expr
+```text
+"pi" blocked=true same=true
+"ng" total=4 done=true err=<nil>
 ```
 
-### Pas à pas
+Le premier appel renvoie la suspension initiale. Le second la consomme et renvoie nil à la place de la suspension suivante. **Le résultat est définitif quand la suspension renvoyée est nil.** Même si l’opération réussit, une autre peut rester en attente, comme dans [l’exemple des deux additions](example_test.go#L27). Conservez le pointeur renvoyé et appelez `Discard` si vous abandonnez le calcul en attente.
 
-`Step` évalue une expression jusqu'à ce qu'elle renvoie une valeur ou se suspende en attente de la réponse à une opération. `Advance` transmet directement cette opération au dispatcher. Si le dispatcher écrit des octets avant de renvoyer `iox.ErrWouldBlock`, il conserve la position d'écriture. L'appelant garde la même suspension pour réessayer.
+### Résultats du répartiteur
 
-La loi de résultat du pas manuel est explicite : si `d.Dispatch(susp.Op())` renvoie `nil` ou `iox.ErrMore`, `Advance` reprend la suspension avec la valeur renvoyée et retourne la suspension suivante avec l'erreur originale ; si elle renvoie `iox.ErrWouldBlock` ou un échec ordinaire, `Advance` retourne le résultat zéro, la suspension originale et cette erreur. `ErrMore` est donc un signal de progrès dans le pas manuel, tandis que `ErrMore` au niveau complétion reste non pris en charge par le `Loop` générique parce que l'opération backend reste vivante.
+[iox](https://code.hybscloud.com/iox) classe l’erreur de `Dispatch`. `Advance` renvoie cette erreur telle quelle. La classification reconnaît les signaux encapsulés dans d’autres erreurs. Si les deux signaux sont présents, `ErrWouldBlock` a priorité.
+
+| Erreur de répartition | `Advance` ou `AdvanceSuspension` | `Exec` ou `ExecExpr` |
+|---|---|---|
+| `nil` | Reprendre une fois avec la réponse | Reprendre le calcul |
+| `iox.ErrMore` | Reprendre une fois, l’interaction restant active | Reprendre le calcul |
+| `iox.ErrWouldBlock` | Conserver la même suspension pour réessayer | Attendre avec un délai adaptatif, puis réessayer |
+| Autre erreur | Conserver la suspension pour reprendre ou abandonner le calcul | Déclencher un panic |
+
+Tant qu’il ne peut pas fournir de réponse, le répartiteur conserve la trace du travail déjà effectué. Une réponse valide peut aussi signaler un échec de l’opération, par exemple en associant le nombre d’octets écrits à une erreur d’écriture.
+
+### Autorisation de réessayer
+
+Même si le socket est de nouveau prêt pour l’écriture, le pair a pu retirer son autorisation entre-temps. L’[exemple d’écriture sous condition](write_session_example_test.go#L133) utilise [tempo](https://code.hybscloud.com/tempo) pour suivre ces deux conditions et [cove](https://code.hybscloud.com/cove) pour les vérifier avant chaque tentative.
+
+| Événement | Action | Contenu du tampon |
+|---|---|---|
+| Le pair donne son accord et le socket est prêt | `AdvanceSuspension` tente l’écriture et renvoie `iox.ErrWouldBlock` | `"pi"` |
+| Le pair retire son accord, le tampon se vide et le socket est de nouveau prêt | Conserver la suspension initiale quand le contrôle de `CheckSuspension` échoue | `""` |
+| Le pair donne à nouveau son accord | Avancer avec la vue validée et utiliser le résultat lorsque `next.Suspension == nil` | `"ng"` |
+
+Les conditions vérifiées doivent rester valides pendant l’exécution de l’opération et la reprise du calcul. Après un blocage, vérifiez-les de nouveau à partir de l’état le plus récent.
+
+## Exécution bloquante
+
+Si l’appelant peut attendre, `Exec` exécute un `kont.Eff` composé de fermetures et `ExecExpr` une expression `kont.Expr` à cadres explicites. Le tampon a ici assez de place pour les deux écritures. S’il se remplissait, il faudrait un autre mécanisme pour libérer de la place pendant l’attente.
 
 ```go
-result, susp := takt.Step[int](exprComputation)
-var err error
-if susp != nil {
-	result, susp, err = takt.Advance(d, susp)
-}
-// result n'est final que si susp == nil. Sinon, conservez susp et traitez err avant la prochaine étape.
+buf := &sendBuffer{data: make([]byte, 0, 4)}
+fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(string(buf.data))
 ```
 
-Si l’autorisation d’une opération en attente peut être révoquée, appelez `cove.CheckSuspension` avec le contexte courant. En cas de refus, conservez la suspension d’origine. Si la condition est satisfaite, passez la vue à `AdvanceSuspension` et assurez-vous que l’autorisation reste valable pendant l’appel. Après `iox.ErrWouldBlock`, vérifiez-la à nouveau au prochain événement pertinent. [Exemple d’écriture sous condition](write_session_example_test.go)
-
-### Gestion des erreurs
-
-Lorsque le type d’erreur de `Throw` correspond au type attendu, `AdvanceError` abandonne la suspension en attente et renvoie `Left(e)`.
-
-```go
-either := takt.ExecError[string](d, computation)
-// Right on success, Left on Throw
-
-either, susp := takt.StepError[string, int](exprComputation)
-var err error
-if susp != nil {
-	either, susp, err = takt.AdvanceError[string](d, susp)
-}
-// either n'est final que si susp == nil. Conservez la suspension en cas de WouldBlock ou d'échec d'infrastructure.
+```text
+2
+2
+ping
 ```
 
-Si la suspension d’une vue `cove.SuspensionView[C, kont.Either[E, A]]` est en attente et que la condition est satisfaite, utilisez `either, view.Suspension, err = takt.AdvanceError(d, view.Suspension)`. Lorsque `view.Suspension == nil`, `either` contient le résultat final et `view.Ctx` reste disponible.
+`Reify` exécute un `Eff` jusqu’au premier résultat ou à la première opération et produit une expression `Expr`. `Reflect` convertit une `Expr` en `Eff`. Si une opération reste en attente, l’expression obtenue, ses copies et sa conversion inverse partagent une seule invocation. Pour exécuter plusieurs fois un programme réutilisable, rappelez Reify à chaque exécution.
 
-### Boucle d'événements
+### Erreurs de l’application
 
-Un `Loop` pilote les calculs au travers d'un `Backend`. Il soumet les opérations, sonde les complétions, les corrèle par `Token` et reprend les continuations suspendues. `NewLoop` accepte des `Option` fonctionnelles. `WithMaxCompletions(n)` panique si `n <= 0` avec `takt: WithMaxCompletions requires n > 0` ; `WithMemory(nil)` panique avec `takt: WithMemory requires a non-nil CompletionMemory`.
-
-`NewLoop` et `NewSubscriptionLoop` exigent une capacité positive. `Submit` et `SubmitExpr` admettent le travail localement ; `Poll` le soumet au backend. Un refus de capacité n'exécute aucun préfixe du programme. `SubmitSuspension` transfère la suspension uniquement en cas de succès. `Ready` distingue le travail nouveau des tentatives différées. Chaque cycle traite le lot avant de reprendre les continuations ; les successeurs attendent un cycle ultérieur. La vidange locale ne libère pas les ressources natives. Voir le [contrat d'exécution](docs/execution.md) et la [portée des preuves](proofs/README.md).
-
-Un programme pur peut terminer immédiatement : vérifiez `done` et la valeur renvoyée par `Submit` ou `SubmitExpr`. `WithMaxCompletions` borne séparément les propositions, les observations et les reprises.
-
-`Backend.Poll([]Completion) (int, error)` rapporte à la fois le nombre de complétions prêtes et tout échec d'infrastructure de sondage ; un backend ne doit pas renvoyer des complétions prêtes avec une erreur de sondage différente de nil. Le `Loop` traite un `iox.ErrWouldBlock` renvoyé par `Poll` comme un tour à vide plutôt que comme une erreur terminale.
-
-Lorsqu'une complétion indique un succès ou un échec ordinaire, `Loop` reprend avec `Completion.ResumeValue()`, y compris les erreurs d'opération encodées dans cette réponse. Les backends habituels remplissent `Value` ; les charges de taille fixe sans pointeurs peuvent utiliser `NewInlineCompletion` et un `CompletionDecoder` pour reporter l'encapsulation dans une interface jusqu'à la reprise. Lire directement `Value` ne décode pas une charge inline ; le décodage peut allouer de la mémoire.
-
-Tous les accès à `Loop` et `SubscriptionLoop` doivent être sérialisés, y compris `Ready`, `Pending` et `Failed`. Les callbacks ne doivent pas réentrer dans les méthodes qui modifient l'état. Ne copiez pas une boucle après sa construction.
-
-`Backend.Submit` doit renvoyer un jeton unique parmi toutes les soumissions encore vivantes dans la boucle. Les jetons sont des clés de corrélation, pas des numéros de séquence ; un backend concret peut utiliser directement une valeur kernel `user_data`. Si un backend réutilise un jeton vivant, la boucle enregistre `ErrLiveTokenReuse`, écarte chaque suspension pendante exactement une fois, puis tout appel ultérieur à `SubmitExpr` / `Submit` / `Poll` / `Run` renvoie cette erreur fatale.
-
-Une complétion portant `iox.ErrWouldBlock` reporte la même suspension à un tour ultérieur, à condition que l'ancienne soumission soit terminée sans réponse ni progrès partiel caché. Une complétion portant `iox.ErrMore` enregistre `ErrUnsupportedMultishot` : l'interaction reste active et nécessite un propriétaire d'abonnement. La boucle traite tout le lot avant de reprendre les réponses. Les réponses stables antérieures au défaut peuvent encore terminer ; leurs suites et les suspensions restantes sont abandonnées selon le contrat de l'adaptateur. `Poll` renvoie d'abord les résultats du préfixe terminé, puis l'erreur conservée lors d'un appel ultérieur ; `Run` renvoie les résultats recueillis avec cette erreur.
-
-Les résultats de `Loop.Poll` sont empruntés jusqu'au prochain `Poll`, `Run` ou `Drain` ; les événements de flux jusqu'au prochain `Poll` ou `Drain`. Copiez les valeurs à conserver. À l'expiration, les références du runner sont effacées, y compris la fin inutilisée du buffer. Cet effacement ne libère pas les ressources : requêtes natives, descripteurs et prêts de buffers gardent leurs propriétaires. Appelez `Loop.Drain` même après une complétion ou un échec pour restituer le slab.
-
-`Loop.Failed()` renvoie l'erreur fatale enregistrée (ou `nil`). `Loop.Drain()` force la boucle dans l'état disposé, écarte chaque suspension pendante exactement une fois et n'enregistre `ErrDisposed` que si aucune erreur fatale n'était déjà présente ; la méthode est idempotente et préserve toute erreur fatale préexistante.
+`ExecError` et `ExecErrorExpr` traitent les effets d’erreur du type indiqué avant d’appeler le répartiteur. Ils renvoient un `kont.Either` contenant `Right` en cas de succès ou `Left` si le calcul lève une erreur. Pour avancer pas à pas, associez `StepError` à `AdvanceError`.
 
 ```go
-loop := takt.NewLoop[*myBackend, int](backend, 128, takt.WithMaxCompletions(64))
+buf := &sendBuffer{}
+program := kont.ExprThrowError[string, int]("denied")
+_, pending := takt.StepError[string](program)
+result, next, err := takt.AdvanceError[string](buf, pending)
+reason, ok := result.GetLeft()
+fmt.Println(reason, ok, next == nil, err)
+```
+
+```text
+denied true true <nil>
+```
+
+L’erreur met fin au calcul avec `Left("denied")`. L’erreur de répartition vaut nil puisque le code d’écriture n’a jamais été appelé.
+
+## Boucle d’événements
+
+`Loop` pilote un `Backend` au moyen de `Submit` et de `Poll`. C’est le principe du modèle *Proactor*. Le backend accepte une requête, puis en signale la fin. Il doit prendre en charge les opérations qu’il reçoit, y compris les effets d’erreur de l’application.
+
+Indiquez une capacité strictement positive à `NewLoop`. `Loop.Submit` et `SubmitExpr` réservent une place avant d’exécuter le programme. Si la boucle est pleine, elle renvoie `iox.ErrWouldBlock` sans l’évaluer. En cas de succès, `done` distingue un résultat immédiat d’une opération placée dans la file locale. Pour transférer une suspension existante, utilisez `SubmitSuspension`. L’appelant en garde la responsabilité si l’appel renvoie une erreur.
+
+Dans cet [exemple](example_test.go#L95), la boucle dispose de deux places et le [backend arithmétique](example_test.go#L15) peut conserver une seule réponse. Le code utilise `add` et `queuedArithmetic` définis dans ce fichier. Au premier tour, la boucle propose les deux additions au backend, qui accepte la première et refuse la seconde.
+
+```go
+backend := &queuedArithmetic{}
+loop := takt.NewLoop[*queuedArithmetic, int](backend, 2, takt.WithMaxCompletions(2))
 defer loop.Drain()
 
-result, done, err := loop.SubmitExpr(exprComputation)
-if err != nil {
-	return err
-}
-if done {
-	fmt.Println(result)
-} else {
-	results, err := loop.Run()
-	fmt.Println(results)
-	if err != nil {
-		return err
+for _, op := range []add{{a: 1, b: 2}, {a: 3, b: 4}} {
+	if _, _, err := loop.SubmitExpr(kont.ExprPerform(op)); err != nil {
+		panic(err)
 	}
 }
+third := kont.ExprReturn(9)
+_, _, err := loop.SubmitExpr(third)
+fmt.Println("full", iox.IsWouldBlock(err), "pending", loop.Pending())
+
+values, err := loop.Poll()
+fmt.Println(values, err, "pending", loop.Pending(), "ready", loop.Ready())
+
+value, done, err := loop.SubmitExpr(third)
+fmt.Println(value, err, "done", done)
+values, err = loop.Poll()
+fmt.Println(values, err, "pending", loop.Pending())
 ```
 
-### Exécuteur de stream / abonnement
-
-`SubscriptionLoop` est l'exécuteur frère pour les observations de stream indexées par route. Un `SubscriptionBackend` démarre une opération avec `Subscribe`, sonde des valeurs `StreamCompletion` et accepte les requêtes `Cancel` pour les routes vivantes. Quand toutes les places sont occupées, `Subscribe` renvoie `iox.ErrWouldBlock` avant d’appeler le backend. Chaque `Subscription` appartient à la boucle qui l’a émise. Lorsqu’il réutilise un `Token`, le backend doit changer la génération du `RouteID` tant que la boucle peut encore recevoir un ancien handle ou une ancienne complétion.
-
-`StreamCompletion.More` signifie que la même route reste vivante après l'observation. `HasValue` et `EventErr` décrivent la preuve de charge utile à cette frontière et sont indépendants de `More` : une complétion peut signaler une valeur et d'autres observations à venir, aucune valeur et d'autres observations à venir, ou une erreur de charge utile alors que la route reste vivante. Une complétion avec `More == false` émet un `StreamEvent` final et retire la route.
-
-`Subscribe` rejette le `RouteID` zéro avec `ErrInvalidRouteID` et l'aliasing de route vivante avec `ErrLiveRouteReuse` ; les deux conditions placent la boucle de stream dans un état fatal. Un `iox.ErrWouldBlock` au niveau du sondage est un tour à vide. Un `SubscriptionBackend` ne doit pas renvoyer des complétions de stream prêtes avec une erreur de sondage différente de nil ; les erreurs de charge utile appartiennent à `StreamCompletion.EventErr`. Les complétions de routes inconnues ou déjà retirées sont des observations périmées et sont ignorées. `Cancel` demande l'annulation de la route sans la retirer immédiatement ; une complétion terminale, `Drain` ou une transition fatale de la boucle la retire.
-
-```go
-type myStreamBackend struct{ /* ... */ }
-
-func (b *myStreamBackend) Subscribe(op kont.Operation) (takt.RouteID, error) {
-	return takt.NewRouteID(tok, generation), nil
-}
-
-func (b *myStreamBackend) Poll(out []takt.StreamCompletion[int]) (int, error) {
-	// Remplir out avec des observations indexées par route.
-	return n, nil
-}
-
-func (b *myStreamBackend) Cancel(id takt.RouteID) error {
-	// Demander l'annulation de la route vivante.
-	return nil
-}
-
-stream := takt.NewSubscriptionLoop[*myStreamBackend, int](
-	backend, 128,
-	takt.WithMaxStreamCompletions(64),
-)
-defer stream.Drain()
-
-sub, err := stream.Subscribe(op)
-if err != nil {
-	return err
-}
-events, err := stream.Poll()
-if err != nil {
-	return err
-}
-fmt.Println(sub.ID(), events)
+```text
+full true pending 2
+[3] <nil> pending 1 ready false
+9 <nil> done true
+[7] <nil> pending 0
 ```
 
-### Mémoire des complétions
+L’appelant soumet à nouveau uniquement le troisième programme. Celui-ci renvoie immédiatement `9`. La boucle conserve la deuxième addition même si `Ready()` renvoie false. Une fois la première réponse récupérée, le backend a de nouveau une place libre. Ainsi, la boucle peut réessayer la deuxième addition au tour suivant et renvoyer `7`.
 
-`NewLoop` utilise [`HeapMemory`](completion_memory.go) comme fournisseur par défaut du buffer de complétion. Si vous voulez que ces buffers proviennent d'un pool borné et stable de slabs de 512 KiB de taille par défaut, passez [`BoundedMemory`](completion_memory.go) via [`WithMemory`](option.go) ; ou fournissez n'importe quelle implémentation de `CompletionMemory` pour contrôler la stratégie d'allocation sans élargir les contrats de `Backend` ni de `Completion`. Les fournisseurs personnalisés doivent renvoyer des slabs vivants exclusifs et non chevauchants, et peuvent traiter `Release` comme un transfert de propriété vers le fournisseur :
+### Un tour de boucle
+
+Chaque appel à `Poll` propose les opérations en file d’attente, recueille un lot de notifications et les associe aux requêtes avant de reprendre les calculs concernés dans l’ordre d’arrivée. `WithMaxCompletions(n)` limite séparément le nombre de soumissions, de notifications et de reprises. L’opération suivante conserve la même place et attend un prochain tour.
+
+| Origine de `iox.ErrWouldBlock` | Suite du traitement |
+|---|---|
+| `Loop.Submit` ou `SubmitExpr` | L’appelant peut soumettre le programme intact dès qu’une place se libère. |
+| `Backend.Submit` | Le backend n’a rien accepté. La boucle conserve l’opération pour un autre tour. |
+| `Backend.Poll` | Le lot est vide. Le code qui pilote la boucle prévoit un prochain tour. |
+| `Completion.Err` d’une requête identifiée | La boucle réessaie l’opération. La requête précédente doit avoir pris fin sans réponse et sans progrès partiel non signalé. |
+
+`Pending()` compte les calculs inachevés. Tant que la boucle fonctionne sans défaillance, `Ready()` indique si de nouveaux travaux ou des réponses à transmettre sont en attente. Avant de vous mettre en attente, prévoyez un réveil par le backend ou un délai avant la prochaine tentative. [`Run`](example_test.go#L70) fait avancer les calculs en adaptant le délai entre les tentatives et rassemble les résultats dans une tranche appartenant à l’appelant.
+
+### Notifications de fin et erreurs
+
+Chaque `Token` doit identifier une seule requête active. La boucle ignore les jetons inconnus et échoue avec `ErrLiveTokenReuse` en cas de réutilisation d’un jeton actif. Que l’opération réussisse ou signale une erreur ordinaire, `Completion.ResumeValue()` fournit la réponse, erreur éventuelle comprise. Cette méthode lit `Value` ou décode les deux mots sans pointeurs fournis à `NewInlineCompletion`. Le décodage peut allouer de la mémoire.
+
+Si une notification associée à une requête active porte `iox.ErrMore`, la boucle enregistre `ErrUnsupportedMultishot`. Les réponses précédentes du lot peuvent encore mener leurs calculs à terme. `Poll` renvoie d’abord les résultats disponibles, puis signale l’erreur enregistrée à l’appel suivant. En l’absence de résultat, l’erreur est immédiate. `Run` renvoie les résultats recueillis avec l’erreur. Le [contrat d’exécution](docs/execution.md) précise le traitement des erreurs du backend et la libération des ressources.
+
+## Abonnements
+
+Utilisez `SubscriptionLoop` lorsqu’une requête peut produire plusieurs événements. Fixez un nombre maximal de routes strictement positif et limitez la taille des lots avec `WithMaxStreamCompletions`. Si `Subscribe` réussit, le backend a accepté la route. Faute de place, la boucle renvoie `iox.ErrWouldBlock` avant d’appeler le backend.
+
+La [source de mesures](subscription_example_test.go#L15) fournit une mesure par tour. L’exemple utilise `readings` et `readingSource` définis dans ce fichier. La première mesure vaut zéro. Avec cette source, annuler l’abonnement avant le tour suivant supprime la deuxième mesure.
 
 ```go
-// Par défaut : HeapMemory + slab de complétion de taille par défaut.
-defaultLoop := takt.NewLoop[*myBackend, int](backend, 128)
-defer defaultLoop.Drain()
+source := &readingSource{}
+loop := takt.NewSubscriptionLoop[*readingSource, int](source, 1, takt.WithMaxStreamCompletions(1))
+defer loop.Drain()
 
-// Limite la longueur du slab de complétion par scrutation (le fournisseur choisit la forme du slab ; Loop tronque la longueur visible à ce plafond).
-cappedLoop := takt.NewLoop[*myBackend, int](backend, 128, takt.WithMaxCompletions(64))
-defer cappedLoop.Drain()
+sub, err := loop.Subscribe(readings{values: []int{0, 7}})
+if err != nil {
+	panic(err)
+}
+poll := func() {
+	events, err := loop.Poll()
+	if err != nil {
+		panic(err)
+	}
+	for _, event := range events {
+		if event.HasValue {
+			fmt.Println("reading", event.Value)
+		}
+		fmt.Println("final", event.Final, "error", event.EventErr)
+	}
+}
 
-// Partagez le même pointeur HeapMemory entre boucles. Ne copiez ni HeapMemory ni BoundedMemory après leur première utilisation.
-heap := &takt.HeapMemory{}
-loopA := takt.NewLoop[*myBackend, int](backendA, 128, takt.WithMemory(heap))
-defer loopA.Drain()
-loopB := takt.NewLoop[*myBackend, int](backendB, 128, takt.WithMemory(heap))
-defer loopB.Drain()
+poll()
+if err := loop.Cancel(sub); err != nil {
+	panic(err)
+}
+fmt.Println("pending after cancel", loop.Pending())
+poll()
+fmt.Println("pending after final event", loop.Pending())
+```
 
-// BoundedMemory : un pool borné de slabs de 512 KiB de taille par défaut. WithPoolCapacity ajuste la capacité de ce pool (iobuf l'arrondit à la puissance de deux supérieure).
-bounded := takt.NewBoundedMemory(takt.WithPoolCapacity(4))
-boundedLoop := takt.NewLoop[*myBackend, int](
-	backend, 128,
-	takt.WithMemory(bounded),
+```text
+reading 0
+final false error <nil>
+pending after cancel 1
+final true error <nil>
+pending after final event 0
+```
+
+`HasValue` permet de distinguer une mesure égale à zéro de l’absence de mesure. `EventErr` signale indépendamment une erreur liée aux données. `StreamCompletion.More` maintient la route active et `Final` indique le dernier événement. Une fois `Cancel` accepté, continuez à interroger la source jusqu’à l’événement final. D’autres backends peuvent encore livrer des valeurs pendant l’annulation.
+
+Utilisez l’abonnement uniquement avec la boucle qui l’a émis. Un `RouteID` associe un jeton à une génération. Chaque événement doit porter la génération attribuée à la soumission pour éviter qu’un événement tardif mette fin à un nouvel abonnement. Voir [identité et annulation des routes](docs/execution.md#subscriptions).
+
+## Propriété et stockage
+
+Passez chaque boucle par pointeur et sérialisez tous les appels, y compris les lectures de l’état. Les fonctions de rappel peuvent consulter l’état. Attendez leur retour avant de le modifier.
+
+| Tranche renvoyée | Durée de validité |
+|---|---|
+| Résultats de `Loop.Poll` | Jusqu’au prochain appel à `Poll`, `Run` ou `Drain` |
+| Événements de `SubscriptionLoop.Poll` | Jusqu’au prochain appel à `Poll` ou `Drain` |
+| Résultats de `Loop.Run` | Appartiennent à l’appelant |
+
+Copiez les entrées à conserver. Les tampons auxquels elles font référence ont leur propre durée de vie. Appelez `Drain` même après un échec. Cet appel libère les ressources locales et préserve la première erreur fatale dans `Failed()`. Même lorsque `Pending() == 0`, l’adaptateur du backend doit encore assurer le suivi des requêtes natives et libérer leur mémoire au terme de leur traitement.
+
+### Mémoire des notifications
+
+`NewLoop` utilise `HeapMemory` par défaut. Avec `WithMemory`, on peut partager un fournisseur par pointeur ou installer sa propre implémentation de `CompletionMemory`. Cette boucle accepte 128 calculs en cours, limite chaque phase à 64 entrées et utilise une réserve de quatre tampons.
+
+```go
+pool := takt.NewBoundedMemory(takt.WithPoolCapacity(4))
+loop := takt.NewLoop[*queuedArithmetic, int](
+	&queuedArithmetic{}, 128,
+	takt.WithMemory(pool),
 	takt.WithMaxCompletions(64),
 )
-defer boundedLoop.Drain()
+defer loop.Drain()
 ```
 
-`BoundedMemory` limite le stockage conservé dans le pool, pas toute la mémoire utilisée. Si le pool est épuisé, un slab supplémentaire de taille par défaut est alloué ; les demandes plus grandes allouent des slabs de taille exacte. `Release` ne conserve pas ces slabs supplémentaires. Appelez `Drain` sur chaque boucle pour rendre son stockage, même après la fin du calcul ou un échec ; la libération des ressources natives reste à la charge de l'intégration.
+`BoundedMemory` limite le nombre de tampons de taille standard conservés en réserve. Chacun dispose d’un budget de 512 Kio. Une réserve épuisée ou une demande de taille supérieure peut entraîner une allocation supplémentaire. Chaque boucle active doit disposer de son propre tampon. Voir les [exigences de stockage](docs/execution.md#completion-storage-and-native-resources) et le [guide des performances](docs/performance.md).
 
-## Aperçu de l'API
+## Exécution des exemples
 
-### Dispatch
+Exécutez les exemples depuis la racine du module pour vérifier leur sortie.
 
-- `Dispatcher[D Dispatcher[D]]`: interface de dispatch non bloquante
-- `Exec[D, R](d D, m kont.Eff[R]) R`: évaluation bloquante de `kont.Eff`
-- `ExecExpr[D, R](d D, m kont.Expr[R]) R`: évaluation bloquante de `kont.Expr`
+```bash
+GOWORK=off go test -run '^Example' -v .
+```
 
-### Pas à pas
-
-- `SuspensionLike[S, R]`: interface reprenable avec `Op` et `Resume`, implémentée par `cove.SuspensionView`
-- `Step[R](m kont.Expr[R]) (R, *kont.Suspension[R])`: évalue jusqu'à la première suspension
-- `AdvanceSuspension[D, S, R](d D, susp S) (R, S, error)`: dispatche une opération via toute valeur `SuspensionLike`
-- `Advance[D, R](d D, susp *kont.Suspension[R]) (R, *kont.Suspension[R], error)`: dispatche une opération
-
-### Gestion des erreurs
-
-- `ExecError[E, D, R](d D, m kont.Eff[R]) kont.Either[E, R]`: bloquante avec erreurs
-- `ExecErrorExpr[E, D, R](d D, m kont.Expr[R]) kont.Either[E, R]`: évaluation de `kont.Expr` avec gestion d'erreurs
-- `StepError[E, R](m kont.Expr[R]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]])`: pas à pas avec erreurs
-- `AdvanceError[E, D, R](d D, susp *kont.Suspension[kont.Either[E, R]]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]], error)`: avancée avec erreurs
-
-### Backend et boucle d'événements
-
-- `Backend[B Backend[B]]`: interface asynchrone de submit/poll
-- `CompletionMemory`: fournisseur local du buffer de complétion de la boucle
-- `HeapMemory`: implémentation par défaut (`sync.Pool` avec slabs typés de taille par défaut)
-- `BoundedMemory`: implémentation adossée à iobuf avec un unique pool borné de slabs de 512 KiB de taille par défaut
-- `Option`: option fonctionnelle pour `NewLoop` (`WithMemory`, `WithMaxCompletions`)
-- `CompletionBufOption`: option fonctionnelle pour `CompletionMemory.CompletionBuf` (`WithSize`)
-- `BoundedMemoryOption`: option fonctionnelle pour `NewBoundedMemory` (`WithPoolCapacity`)
-- `Token`: corrélation soumission-complétion (`uint64`)
-- `Completion`: token, résultat et charge de réponse directe ou inline
-- `Completion.ResumeValue() kont.Resumed`: obtient la réponse dans l'une ou l'autre représentation
-- `CompletionDecoder`: décode deux mots sans pointeurs lors de la reprise
-- `NewInlineCompletion(token Token, word0, word1 uint64, decoder CompletionDecoder, err error) Completion`: construit une complétion inline
-- `NewLoop[B, R](b B, capacity int, opts ...Option) *Loop[B, R]`: crée une boucle d'événements (avec `HeapMemory` et un slab par défaut si rien n'est précisé)
-- `(*Loop[B, R]).SubmitExpr(m kont.Expr[R]) (R, bool, error)`: réserve et évalue ; résultat immédiat ou suspension en file
-- `(*Loop[B, R]).Submit(m kont.Eff[R]) (R, bool, error)` réserve une place avant d'appeler `kont.Step(m)`, puis renvoie le résultat ou met la suspension en file d'attente.
-- `(*Loop[B, R]).Poll() ([]R, error)`: sonde et dispatche les complétions
-- `(*Loop[B, R]).Run() ([]R, error)`: fait avancer le tout jusqu'à complétion
-- `(*Loop[B, R]).SubmitSuspension(s *kont.Suspension[R]) error`
-- `(*Loop[B, R]).Ready() bool`
-- `(*Loop[B, R]).Pending() int`: lignées de calcul locales, y compris les tentatives différées
-- `(*Loop[B, R]).Failed() error`: erreur fatale terminale, ou nil
-- `(*Loop[B, R]).Drain() int`: abandonne les suspensions en attente et dispose la boucle
-- `ErrLiveTokenReuse`: le backend a réutilisé un jeton encore vivant dans la boucle
-- `ErrUnsupportedMultishot`: une complétion multishot n'est pas prise en charge par le `Loop` générique
-- `ErrDisposed`: la boucle a été disposée via `Drain`
-
-### Routes de stream
-
-- `RouteID`: identité de route de stream (`Token` plus génération)
-- `NewRouteID(token Token, generation uint64) RouteID`: construit un identifiant de route pour les backends de stream
-- `RouteID.Token() Token`: composant token
-- `RouteID.Generation() uint64`: composant génération
-- `RouteID.IsZero() bool`: test de route réservée invalide
-- `Subscription[A]`: identité opaque de route de stream
-- `Subscription[A].ID() RouteID`: identité de route portée par le descripteur
-- `Subscription[A].IsZero() bool`: test du descripteur zéro ; ne consulte pas l'état actif de la route
-- `StreamCompletion[A]`: `{ID, Value, HasValue, EventErr, More}`
-- `StreamCompletion[A].RouteOutcome() iox.Outcome`: projection vers le vocabulaire de résultats `iox`
-- `StreamEvent[A]`: `{Subscription, Value, HasValue, Final, EventErr}`
-- `SubscriptionBackend[B, A]`: interface abstraite de backend de stream (`Subscribe`, `Poll`, `Cancel`)
-- `SubscriptionOption`: options fonctionnelles pour `NewSubscriptionLoop`
-- `WithMaxStreamCompletions(n)`: plafonne le buffer de complétions de stream par sondage
-- `NewSubscriptionLoop[B, A](b B, capacity int, opts ...SubscriptionOption) *SubscriptionLoop[B, A]`: crée un exécuteur de stream
-- `(*SubscriptionLoop[B, A]).Subscribe(op kont.Operation) (Subscription[A], error)`: démarre une opération productrice de route
-- `(*SubscriptionLoop[B, A]).Poll() ([]StreamEvent[A], error)`: sonde les événements indexés par route
-- `(*SubscriptionLoop[B, A]).Cancel(sub Subscription[A]) error`: demande l'annulation de route
-- `(*SubscriptionLoop[B, A]).Pending() int`: compte les routes de stream vivantes
-- `(*SubscriptionLoop[B, A]).Failed() error`: erreur fatale terminale, ou nil
-- `(*SubscriptionLoop[B, A]).Drain() int`: annule ou retire les routes possédées et met au rebut la boucle de stream
-- `ErrLiveRouteReuse`: le backend a réutilisé une route encore vivante
-- `ErrInvalidRouteID`: le backend a renvoyé le `RouteID` zéro réservé
-- `ErrUnknownSubscription`: le descripteur de souscription n'est pas vivant dans la boucle de stream
-
-### Pont
-
-- `Reify[A](kont.Eff[A]) kont.Expr[A]`: Cont → Expr
-- `Reflect[A](kont.Expr[A]) kont.Eff[A]`: Expr → Cont
-
-## Schémas pratiques
-
-Utilisez un `Backend` avec `Loop`, ou un `Dispatcher` avec `Exec` et `Advance`. Ce sont des chemins distincts : Loop n'appelle pas automatiquement Dispatcher. `ExecError` et `AdvanceError` interprètent explicitement les effets d'erreur d'application. Un Loop brut exige un backend/interpréteur qui traite toutes les opérations admises, effets d'erreur compris. Les [exemples exécutables](example_test.go) montrent les suspensions suivantes, les résultats immédiats et l'admission différée au backend.
-
-Le guide de [vérification](docs/verification.md) décrit les contrôles et la portée des preuves. Le guide de [performance](docs/performance.md) couvre la localité, l'ordonnancement, l'attente adaptative, la répartition typée et les mesures reproductibles.
+[Référence de l’API](https://pkg.go.dev/code.hybscloud.com/takt) · [Vérification](docs/verification.md)
 
 ## Références
 

@@ -2,118 +2,69 @@
 
 ## Dispatch
 
-`Step` evaluates a `kont.Expr` to a result or a suspension waiting for one
-operation's reply. A valid reply can resume that suspension once and may
-expose another operation. In the Proactor path, `Backend.Submit` returns a
-token on acceptance. `Loop.Poll` uses the token to deliver a reply reported
-by `Backend.Poll`. For a socket write, writability permits an attempt. The
-write completion reports its result, such as the number of bytes written.
-[Proactor pattern](https://www.dre.vanderbilt.edu/~schmidt/PDF/proactor.pdf)
+A [kont suspension](https://pkg.go.dev/code.hybscloud.com/kont#Suspension) holds a pending operation and the continuation that needs its reply. In direct dispatch, a `Dispatcher` attempts the operation. In the [Proactor pattern](https://www.dre.vanderbilt.edu/~schmidt/PDF/proactor.pdf), a backend accepts the operation and assigns a token. The loop uses that token to match a later completion to the suspension.
 
-`Advance` and `AdvanceSuspension` call a `Dispatcher` directly. On `nil`
-or `iox.ErrMore`, they resume with the reply. On `iox.ErrWouldBlock` or an
-ordinary dispatch failure, they return the original suspension and error.
-On WouldBlock the dispatcher retains any partial work, and blocking runners
-wait and retry. Wrapped errors follow `iox.Classify`, with WouldBlock taking
-precedence when both sentinels match.
+`Step` yields a value or an affine suspension $s=(o,k)$. One driver owns the suspension pointer and may discard it or resume the continuation $k$ once with a valid reply $v$ to $o$. `Advance` and `AdvanceSuspension` dispatch before resuming and return the dispatch error.
+
+```math
+\begin{array}{l|ll}
+\mathrm{iox.Classify}(\mathit{err}) & \text{direct dispatch error} & \text{matched }\mathtt{Completion.Err}\\ \hline
+\mathsf{OK}         & k(v)           & \text{deliver reply in this poll}\\
+\mathsf{WouldBlock} & \text{keep }s  & \text{defer }s\\
+\mathsf{More}       & k(v)           & \text{record }\mathtt{ErrUnsupportedMultishot}\\
+\mathsf{Failure}    & \text{keep }s  & \text{deliver reply in this poll}
+\end{array}
+```
+
+These columns describe different calls. A direct dispatch failure leaves the operation with its caller. A one-shot completion can represent a failed operation with a valid reply, such as a byte count and a write error. The backend must encode that error in the reply. The loop calls `Completion.ResumeValue()` to obtain it. A backend that reports an error from `Poll` itself must return zero entries.
+
+Wrapped errors follow `iox.Classify`. WouldBlock takes precedence when both signals match. On a blocked dispatch, the dispatcher keeps all operands and partial progress. `Exec` and `ExecExpr` retry with adaptive backoff and panic on dispatch failure. For manual stepping, keep the returned suspension after each attempt. A successful reply may lead to another operation.
+
+The [write session](../write_session_example_test.go) tracks writability and peer permission with `tempo.Both`. On events for its route, it checks both with `cove.CheckSuspension` before dispatch. After a partial write, the caller keeps the suspension and the dispatcher saves the byte offset. If the peer revokes permission, the next writable event leaves the suffix pending. Permission must hold through dispatch and resumption.
 
 ## One-shot computations
 
-`NewLoop(backend, capacity, options...)` provisions a positive number of
-computation records. Completion slab size is a separate bound. `Submit` and
-`SubmitExpr` reserve before evaluating a program. On local capacity
-exhaustion they return `iox.ErrWouldBlock` without executing a prefix.
-An immediate return releases the record and reports `done == true`. A pending
-operation enters the local queue for `Poll` to offer to the backend.
-`SubmitSuspension` transfers an unused non-nil suspension on success. On error
-the caller retains it.
+`NewLoop(backend, capacity, options...)` provisions a positive number $C$ of computation records. Each unfinished computation keeps a single slot across suspensions, so $\operatorname{Pending}()\le C$. The size of the completion buffer limits work per poll independently of $C$.
 
-Each `Poll` offers at most the completion-slab length of queued operations from
-a FIFO snapshot, services the backend, accounts every fetched observation, then
-resumes eligible replies in observation order. Each phase has its own count
-budget. Successors reuse their existing record and enter a later offer round.
-The fixed index admits all valid token distributions. Lookup can cost O(capacity).
-Synchronous fatal disposal and `Drain` also cost O(capacity).
+`Submit` and `SubmitExpr` reserve before evaluating a program. If the loop is full, they return `iox.ErrWouldBlock` without executing any part of the program. An immediate return releases the record and reports `done == true`. A pending operation enters the local queue. `SubmitSuspension` transfers an unused non-nil suspension on success. On any error the caller retains it.
 
-Eligible replies retain positions in the current completion slab. There are at
-most as many replies as fetched entries, and the resumption budget consumes all
-of them before slab clearing or another backend poll. Retaining replies across
-rounds would require a different storage contract. See [performance](performance.md)
-for identity partitioning, queue addressing and cost measurement.
+### One poll
 
-An error from `Backend.Submit` means the backend accepted no work on that
-attempt. WouldBlock defers the request. Other submission errors abort the
-local runner. The native binding retains accepted requests after a fault.
-For a matching completion that reports an operation failure, the backend
-encodes the failure in the reply supplied by `Completion.ResumeValue()`.
-If `Backend.Poll` returns any completions, its error must be nil. It can
-report a later service failure on a subsequent poll.
+1. **Offer queued operations.** The loop takes a FIFO snapshot and offers at most the completion buffer’s length in operations. A `Backend.Submit` error means the backend accepted no work for that attempt. WouldBlock queues the same suspension for a later round. Other submission errors abort the loop. An accepted token must be unique among live submissions. Live reuse causes `ErrLiveTokenReuse`. Before reusing a retired token, exclude any delayed observations or control references that could be mistaken for the new submission.
+2. **Collect completions.** `Backend.Poll` fills the first $n$ entries and returns $0\le n\le\mathrm{len}(\mathit{out})$. Poll-level WouldBlock means an idle round. Other poll errors abort the loop. Return any valid batch with a nil error before reporting a later service failure.
+3. **Match the full batch.** The loop skips unknown tokens and removes each matched token before classifying its completion. A WouldBlock completion permits a new offer only after the old submission retired without a reply or hidden partial progress. A matched `iox.ErrMore` means the operation remains live. The loop records `ErrUnsupportedMultishot` and skips delivery of the rest of that batch.
+4. **Resume in observation order.** Eligible replies refer to positions in the current completion buffer. The loop consumes all of them before clearing or reusing it. Each successor reuses the same record and enters a later offer round.
 
-`Completion.ResumeValue()` returns `Value` for an ordinary completion. For
-an inline completion, it invokes the `CompletionDecoder` on the two non-pointer
-words supplied to `NewInlineCompletion`. This can avoid boxing during the
-backend poll. Decoding may still allocate.
+`WithMaxCompletions(n)` bounds offers, observations and resumptions separately. The fixed index accepts all valid token distributions. Lookup, synchronous fatal disposal and `Drain` each cost O(capacity) in the worst case. See [performance](performance.md) for the index, queues and measurement limits.
 
-A matched completion classified as More leaves its suspension unresumed and
-records `ErrUnsupportedMultishot`. A terminal WouldBlock completion may rearm
-only when the old submission has retired with no reply or hidden partial
-progress. Both refusal and rearm preserve the suspension as deferred work.
-`Pending` counts all locally owned lineages.
-`Ready` reports fresh requests or eligible retained replies while the loop is
-healthy. A stored failure makes it false even while earlier replies resume.
-External drivers must combine it with native readiness, deadlines and cleanup
-obligations before parking. `Run` retries with `iox.Backoff` and resets it when
-a suspension resumes.
+`Completion.ResumeValue()` returns `Value` for an ordinary completion. For an inline completion, it invokes the `CompletionDecoder` on the two non-pointer words supplied to `NewInlineCompletion`. This can avoid boxing during the backend poll. Decoding may still allocate.
 
-The write session tracks writability and peer permission with `tempo.Both`. On events for its route, it checks both with `cove.CheckSuspension` before dispatch. After a partial write, the caller keeps the suspension and the dispatcher saves the byte offset for the next permitted attempt. [Write-session example](../write_session_example_test.go)
+### Driving and stopping
 
-Use `Loop` when the conditions for delivering a reply stay valid through
-batch processing. On a batch fault, earlier valid replies can still resume.
-The loop discards their successors and the remaining pending suspensions.
-If the prefix produced results, `Poll` returns them first and reports the stored
-error on the next call. With no results it reports the error immediately.
-`Run` returns collected results and the error together.
-Resource-producing operations need an independent owner for each undelivered
-descriptor, buffer or other value. This abort contract assumes callbacks return
-normally. Serialize access to each loop, keep state-changing calls non-reentrant,
-and use the constructed loop by pointer.
+`Ready()` reports fresh requests or eligible replies while the loop is healthy. Deferred retries alone count toward `Pending()` and leave `Ready()` false. A stored failure also makes it false, even while an earlier reply resumes. Each call to `Poll` allows bounded retries. External drivers must account for native readiness, retry deadlines and cleanup before parking. `Run` retries with `iox.Backoff` and resets it when a suspension resumes.
 
-`Poll` returns a result slice borrowed until the next `Poll`, `Run` or `Drain`.
-The runner clears the expired window, including idle and fatal early returns.
-Copy the results you need to retain. `Run` collects results in a caller-owned
-slice that survives subsequent loop calls. Provisioned runner bookkeeping
-allocates no heap storage during transitions. Measure capture construction,
-user computation, decoding and backend allocations separately.
+A binding must keep replies and any conditions on their delivery valid through batch processing. On a batch fault, earlier stable replies can still resume. The loop discards their successors and the remaining pending suspensions. If the prefix produced results, `Poll` returns them first and reports the stored error on the next call. With no results it reports the error immediately. `Run` returns collected results and the error together. Resource-producing operations need an independent owner for every undelivered descriptor, buffer or other value.
+
+`Poll` returns a slice borrowed until the next `Poll`, `Run` or `Drain`. The runner clears expired references even on idle and fatal returns. Copy results that must survive that boundary. `Run` collects results in a caller-owned slice. Provisioned runner bookkeeping allocates no heap storage during transitions. Program construction, continuations, decoding, backend calls and result collection have separate costs.
 
 ## Subscriptions
 
-`NewSubscriptionLoop(backend, capacity, options...)` provisions a fixed number
-of routes. At capacity, `Subscribe` returns `iox.ErrWouldBlock` before calling
-the backend. Success means the backend accepted the route. Pass the returned
-handle only to the loop that issued it. When reusing a token, the backend needs
-a fresh generation while an older handle or completion can still reach the loop.
-`StreamCompletion.More` keeps the route live regardless of `HasValue` or
-`EventErr`. When `More` is false, the event is final and the route retires.
-Successful `Cancel` retains the route until terminal observation or local disposal.
-`Subscription.IsZero` tests the handle's zero value. A copied nonzero handle
-keeps its identity after retirement.
-`Drain` retires every local route and requests cancellation once for each route
-without an accepted cancellation request. The native binding must retain failed
-cancel requests and dispose buffered or late resource-bearing events.
-A payload borrowed by the application follows its own release conditions after the route ends.
-The event slice is borrowed until the next `Poll` or `Drain`. The loop clears
-expired value and error references, including the unused tail after a smaller batch.
+`NewSubscriptionLoop(backend, capacity, options...)` provisions a positive number of routes. `WithMaxStreamCompletions` independently caps observations per poll. At capacity, `Subscribe` returns `iox.ErrWouldBlock` before calling the backend. A backend refusal leaves no route. Success means the backend accepted the route. Pass the returned handle only to the loop that issued it.
+
+A `RouteID` pairs a token with a generation. The zero pair and reuse of a live pair cause fatal errors (`ErrInvalidRouteID` and `ErrLiveRouteReuse`). Use a fresh generation whenever an older handle or completion for the token could still reach the loop. Report the generation assigned at submission on every event. The loop ignores unknown and retired routes.
+
+`SubscriptionLoop.Poll` emits one event per matching completion, with $\mathrm{Final}=\neg\mathrm{More}$. A live event can carry a value, a payload error or neither. A final event can also carry a value or error. Inspect `HasValue` and `EventErr` independently. `StreamCompletion.RouteOutcome()` returns `iox.OutcomeMore` whenever `More` is true, otherwise `iox.OutcomeFailure` on a payload error and `iox.OutcomeOK` on success. Poll-level errors follow the same empty-batch rule as one-shot requests.
+
+A successful `Cancel` keeps the route live. Repeated calls for that live route return nil without another backend request. A refusal leaves the cancellation available for retry. A final event, local disposal or a fatal error retires the route. `Subscription.IsZero` tests only the handle’s identity. A copied handle stays nonzero after retirement, and a healthy loop returns `ErrUnknownSubscription` for a zero or retired handle.
+
+`Drain` retires every local route and requests cancellation once for each route without an accepted cancellation request. The native binding must handle refused cancellations and dispose of buffered or late resources. The event slice is borrowed until the next `Poll` or `Drain`. The loop clears expired value and error references, including the unused tail after a smaller batch. Referenced payloads follow their own release conditions.
 
 ## Completion storage and native resources
 
-Completion-slab release requires an explicit `Loop.Drain`, even after a program
-finishes or the loop fails. Share `HeapMemory` and `BoundedMemory` providers by
-pointer throughout their lifetime.
-`BoundedMemory` limits retained pooled storage. Pool exhaustion allocates an extra
-default-sized slab. Oversized requests allocate exact-size slabs. Total live
-storage can therefore exceed the pool capacity.
+Give each loop one owner, pass it by pointer and serialize all access, including status reads. Callbacks may inspect status. Wait for them to return before making state changes. The abort contract assumes callbacks return normally. Both loops preserve their first fatal error in `Failed()`. An explicit `Drain` is idempotent and records `ErrDisposed` if there was no earlier failure.
 
-`urex.LoopBackend` adapts the native backend for `takt.Loop`. The caller retains
-ownership of the backend and its ring. A ring binding retains backing storage,
-request identities and cleanup capacity until both target and control requests
-can retire, even if `Pending() == 0`. See [proof scope](../proofs/README.md).
+`Loop.Drain` returns the completion buffer to its provider exactly once, even after completion or failure. A custom `CompletionMemory` provider must give each live loop exclusive, non-overlapping storage. Without a size hint it returns a nonempty buffer. A `WithSize(n)` request requires at least $n$ entries. The loop limits the visible length to $n$. Release transfers the buffer back to the provider.
+
+Share `HeapMemory` and `BoundedMemory` providers by pointer. `HeapMemory` uses a `sync.Pool` for default-sized buffers only. `BoundedMemory` pools buffers sized for a 512 KiB budget. `WithPoolCapacity` sets the number retained, rounded up to a power of two. Pool exhaustion allocates another default-sized buffer. Oversized requests allocate exact-size buffers. The pool drops overflow buffers on release. Live storage can exceed the pool capacity.
+
+`urex.LoopBackend` adapts the native backend for `takt.Loop`. The caller retains ownership of the backend and its ring. A ring binding retains backing storage, request identities and cleanup capacity until both target and control requests can retire, even if `Pending() == 0`. See [proof scope](../proofs/README.md).

@@ -89,3 +89,34 @@ func ExampleLoop() {
 	// admitted: 1 backend accepted: false
 	// completed: [7] <nil>
 }
+
+// The loop can hold two computations, but the backend can hold only one
+// reply. The loop retries the second operation on the next poll.
+func ExampleLoop_Poll() {
+	backend := &queuedArithmetic{}
+	loop := takt.NewLoop[*queuedArithmetic, int](backend, 2, takt.WithMaxCompletions(2))
+	defer loop.Drain()
+
+	for _, op := range []add{{a: 1, b: 2}, {a: 3, b: 4}} {
+		if _, _, err := loop.SubmitExpr(kont.ExprPerform(op)); err != nil {
+			panic(err)
+		}
+	}
+	third := kont.ExprReturn(9)
+	_, _, err := loop.SubmitExpr(third)
+	fmt.Println("full", iox.IsWouldBlock(err), "pending", loop.Pending())
+
+	values, err := loop.Poll()
+	fmt.Println(values, err, "pending", loop.Pending(), "ready", loop.Ready())
+
+	// A slot is free. Only the third program needs another SubmitExpr.
+	value, done, err := loop.SubmitExpr(third)
+	fmt.Println(value, err, "done", done)
+	values, err = loop.Poll()
+	fmt.Println(values, err, "pending", loop.Pending())
+	// Output:
+	// full true pending 2
+	// [3] <nil> pending 1 ready false
+	// 9 <nil> done true
+	// [7] <nil> pending 0
+}
