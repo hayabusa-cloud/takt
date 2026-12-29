@@ -51,32 +51,32 @@ func (p writePermission) Step(e writeEvent) writePermission {
 
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-// The in-memory send buffer retains the offset across partial writes.
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
-func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
-		return nil, iox.ErrWouldBlock
-	}
-	b.offset = 0
-	return len(text), nil
+// The transport drains accepted bytes between attempts.
+type sendBuffer struct {
+	data []byte
 }
 
-// The caller keeps the pending write. The dispatcher remembers how many
-// bytes it has already accepted for that write.
+func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
+		return nil, iox.ErrWouldBlock
+	}
+	return w.offset, nil
+}
+
+// Each write gets a fresh writeMessage. Retrying the same suspension
+// gives the dispatcher the same message and its saved offset.
 func ExampleAdvance_partialWrite() {
 	buf := &sendBuffer{data: make([]byte, 0, 2)}
-	_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+	_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 	_, next, err := takt.Advance(buf, pending)
 	fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -99,7 +99,7 @@ type writeSession struct {
 }
 
 func startWrite(route takt.RouteID, text string, capacity int) writeSession {
-	_, pending := takt.Step(kont.ExprPerform(writeMessage{text: text}))
+	_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: text}))
 	return writeSession{
 		route:   route,
 		state:   tempo.Both(writability(false), writePermission(false)),

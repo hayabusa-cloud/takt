@@ -15,7 +15,9 @@
 // Use [Step] to run a kont.Expr until it returns a result or suspends.
 // Pass the pending suspension to [Advance] for one [Dispatcher] call.
 // Keep the returned pointer. A nil pointer marks the final result, even when
-// the result is the zero value. To abandon a pending suspension, call Discard.
+// the result is the zero value. To abandon a pending suspension, call
+// [code.hybscloud.com/kont.Suspension.Discard]. This skips the continuation.
+// The caller must still account for any bytes the dispatcher already accepted.
 //
 // [code.hybscloud.com/iox.Classify] determines whether to deliver a reply.
 // A nil error or [code.hybscloud.com/iox.ErrMore] delivers it once. The

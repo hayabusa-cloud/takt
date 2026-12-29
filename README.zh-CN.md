@@ -27,29 +27,29 @@ go get code.hybscloud.com/takt
 
 ## 单步执行
 
-`Dispatcher` 每次尝试执行一个操作。在这个[内存写入示例](write_session_example_test.go#L52)中，`kont.Phantom[int]` 声明了应答类型。缓冲区每次只处理一个待完成的写操作，因此用一个偏移量就能记录已经接收了多少字节。
+`Dispatcher` 每次尝试执行一个操作。在这个[内存写入示例](write_session_example_test.go#L52)中，`kont.Phantom[int]` 声明了应答类型。每次写入都要创建一个新的 `writeMessage`。调度器在其中记录下一个待写入字节的位置。
 
 ```go
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
+type sendBuffer struct {
+	data []byte
+}
+
 func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
 		return nil, iox.ErrWouldBlock
 	}
-	b.offset = 0
-	return len(text), nil
+	return w.offset, nil
 }
 ```
 
@@ -57,7 +57,7 @@ func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 2)}
-_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 _, next, err := takt.Advance(buf, pending)
 fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -72,7 +72,9 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 "ng" total=4 done=true err=<nil>
 ```
 
-第一次调用返回原来的挂起对象。第二次调用将其消耗，返回的后继对象为 nil。**后继对象为 nil 时，才能使用计算的最终结果。** 一次调度成功后，仍可能有下一个操作等待执行，参见[两次加法](example_test.go#L27)。保留返回的指针，放弃计算时对仍挂起的对象调用 `Discard`。
+第一次调用返回原来的挂起对象。第二次调用将其消耗，返回的后继对象为 nil。**后继对象为 nil 时，才能使用计算的最终结果。** 一次调度成功后，仍可能有下一个操作等待执行，参见[两次加法](example_test.go#L27)。
+
+保留返回的指针，放弃计算时对仍挂起的对象调用 `Discard`。第一次调用后放弃写入，缓冲区中仍保留着 `"pi"`。下一次写入从新消息的第一个字节开始。
 
 ### 调度结果
 
@@ -105,8 +107,8 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 4)}
-fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
-fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(takt.Exec(buf, kont.Perform(&writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(&writeMessage{text: "ng"})))
 fmt.Println(string(buf.data))
 ```
 

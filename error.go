@@ -80,9 +80,12 @@ func (h dispatcherErrorHandler[D, E]) Dispatch(op kont.Operation) (kont.Resumed,
 // a final [kont.Either] directly or nil for Right of the zero value of R.
 // A custom DispatchError can finish with (answer, false), where answer is
 // a [kont.Either] or nil for Left of the zero value of E. A raised error
-// takes precedence over both the reply and the decision to resume. Matching
-// operations share one [kont.ErrorContext] per run. The runner leaves it
-// as the operation set it.
+// takes precedence over both the reply and the decision to resume.
+//
+// Matching operations handled by this run share one [kont.ErrorContext].
+// The runner leaves it as the operation set it. [kont.CatchError] runs
+// its body and recovery under separate error-only handlers. Handle other
+// effects inside those computations. They cannot reach the outer dispatcher.
 func ExecError[E any, D Dispatcher[D], R any](d D, m kont.Eff[R]) kont.Either[E, R] {
 	// A Shift body can inspect its continuation's answer, so wrap it here.
 	body := func(k func(kont.Resumed) kont.Resumed) kont.Resumed {

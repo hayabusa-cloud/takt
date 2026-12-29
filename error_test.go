@@ -527,6 +527,28 @@ func TestErrorAnswerPreservesContext(t *testing.T) {
 	}
 }
 
+func TestExecErrorCatchContexts(t *testing.T) {
+	t.Parallel()
+	var seen []*kont.ErrorContext[string]
+	observe := kont.Perform(contextOp{dispatch: func(ctx *kont.ErrorContext[string]) (kont.Resumed, bool) {
+		seen = append(seen, ctx)
+		return 1, true
+	}})
+	body := kont.Then(observe, kont.ThrowError[string, int]("recover"))
+	caught := kont.CatchError(body, func(string) kont.Eff[int] { return observe })
+	m := kont.Then(observe, kont.Then(caught, observe))
+	if got := takt.ExecError[string](&testDispatcher{}, m); got != kont.Right[string](1) || len(seen) != 4 {
+		t.Fatalf("got %v and %d observations, want Right(1) and 4", got, len(seen))
+	}
+	before, inside, recovery, after := seen[0], seen[1], seen[2], seen[3]
+	if before != after {
+		t.Error("outer context changed across CatchError")
+	}
+	if inside == before || recovery == before || inside == recovery {
+		t.Error("outer run, catch body and recovery must have distinct contexts")
+	}
+}
+
 func TestErrorContextLifetime(t *testing.T) {
 	t.Parallel()
 	d := &testDispatcher{}
