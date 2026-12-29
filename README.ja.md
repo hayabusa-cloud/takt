@@ -89,12 +89,12 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 
 ### 再試行前の許可の確認
 
-ソケットが書き込み可能になっても、その間に相手が許可を取り消しているかもしれません。[許可を確認して書き込む例](write_session_example_test.go#L133)では、[tempo](https://code.hybscloud.com/tempo) で両方の条件を追跡し、試行のたびに [cove](https://code.hybscloud.com/cove) で確認します。
+相手が許可を取り消した後で、ソケットが再び書き込み可能になることがあります。[許可を確認して書き込む例](write_session_example_test.go#L133)では、[tempo](https://code.hybscloud.com/tempo) で両方の条件を追跡します。試行のたびに [cove/step](https://code.hybscloud.com/cove) の [`step.Observe`](write_session_example_test.go#L117) で最新の観測結果と保留中の書き込みを組み合わせます。
 
 | イベント | 処理 | バッファの内容 |
 |---|---|---|
 | 許可があり、ソケットが書き込み可能になる | `AdvanceSuspension` が書き込みを試み、`iox.ErrWouldBlock` を返す | `"pi"` |
-| 許可が取り消され、バッファが空になり、再び書き込み可能になる | `CheckSuspension` の条件を満たさないため、元の中断オブジェクトを保持する | `""` |
+| 許可が取り消され、バッファが空になり、再び書き込み可能になる | `view.PendingIf` が `false` を返すので、元の中断オブジェクトを保持する | `""` |
 | 再び許可される | 確認済みのビューで処理を進め、`next.Suspension == nil` になったら結果を使う | `"ng"` |
 
 確認した条件がディスパッチと計算の再開を終えるまで成立するようにしてください。処理が進まなかったときは、再試行の前に最新の状態で確認し直します。
@@ -135,7 +135,7 @@ fmt.Println(reason, ok, next == nil, err)
 denied true true <nil>
 ```
 
-エラーが送出され、計算は `Left("denied")` を返して終了します。書き込み処理は呼ばれていないので、ディスパッチのエラーは nil です。
+`StepError` はエラーを送出する操作で計算を中断します。`AdvanceError` は `Left("denied")` を返します。書き込み処理は呼ばれていないので、ディスパッチのエラーは nil です。
 
 ## イベントループ
 
@@ -143,7 +143,7 @@ denied true true <nil>
 
 `NewLoop` には正の容量を指定します。`Loop.Submit` と `SubmitExpr` はプログラムを実行する前にスロットを確保します。満杯ならプログラムを評価せずに `iox.ErrWouldBlock` を返します。成功時は `done` で、結果がすぐに得られたか、操作がローカルキューに入ったかを区別します。既存の中断オブジェクトを渡すには `SubmitSuspension` を使います。エラーが返った場合は呼び出し側が引き続き所有します。
 
-この[例](example_test.go#L95)では、ループにスロットが 2 つありますが、[加算用バックエンド](example_test.go#L15)が保持できる応答は 1 件です。コードは同じファイルの `add` と `queuedArithmetic` を使います。最初のポーリングでループが 2 件の加算を依頼すると、バックエンドは 1 件目を受け付け、2 件目を断ります。
+この[例](example_test.go#L95)では、ループにスロットが 2 つありますが、[加算用バックエンド](example_test.go#L43)が保持できる応答は 1 件です。コードは同じファイルの `add` と `queuedArithmetic` を使います。最初のポーリングでループが 2 件の加算を依頼すると、バックエンドは 1 件目を受け付け、2 件目を断ります。
 
 ```go
 backend := &queuedArithmetic{}

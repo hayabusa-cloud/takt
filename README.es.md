@@ -89,12 +89,12 @@ Si todavía no puede entregar una respuesta, el despachador conserva el progreso
 
 ### Permiso para volver a intentarlo
 
-Cuando el socket vuelve a admitir escrituras, el otro extremo puede haber revocado el permiso. El [ejemplo de escritura con control de permisos](write_session_example_test.go#L133) usa [tempo](https://code.hybscloud.com/tempo) para seguir ambas condiciones y [cove](https://code.hybscloud.com/cove) para comprobarlas antes de cada intento.
+El socket puede volver a admitir escrituras después de que el otro extremo haya revocado el permiso. El [ejemplo de escritura con control de permisos](write_session_example_test.go#L133) sigue ambas condiciones con [tempo](https://code.hybscloud.com/tempo). Antes de cada intento, [`step.Observe`](write_session_example_test.go#L117) de [cove/step](https://code.hybscloud.com/cove) asocia la observación más reciente con la escritura pendiente.
 
 | Evento | Acción | Contenido del búfer |
 |---|---|---|
 | Hay permiso y el socket admite escrituras | `AdvanceSuspension` intenta escribir y devuelve `iox.ErrWouldBlock` | `"pi"` |
-| Se revoca el permiso, se vacía el búfer y el socket vuelve a admitir escrituras | Conservar la suspensión original si falla la comprobación de `CheckSuspension` | `""` |
+| Se revoca el permiso, se vacía el búfer y el socket vuelve a admitir escrituras | `view.PendingIf` devuelve `false`, por lo que se conserva la suspensión original | `""` |
 | Se restablece el permiso | Avanzar con la vista validada y usar el resultado cuando `next.Suspension == nil` | `"ng"` |
 
 Las condiciones comprobadas deben mantenerse durante el despacho y la reanudación. Si un intento se bloquea, compruébelas de nuevo con el estado más reciente antes de reintentar la operación.
@@ -135,7 +135,7 @@ fmt.Println(reason, ok, next == nil, err)
 denied true true <nil>
 ```
 
-El cálculo termina con `Left("denied")`. El error de despacho es nil porque nunca se ejecutó la escritura.
+`StepError` suspende el cálculo al llegar a la operación que lanza el error. `AdvanceError` devuelve `Left("denied")` con un error de despacho nulo porque nunca se ejecutó la escritura.
 
 ## Bucle de eventos
 
@@ -143,7 +143,7 @@ El cálculo termina con `Left("denied")`. El error de despacho es nil porque nun
 
 Pase una capacidad positiva a `NewLoop`. `Loop.Submit` y `SubmitExpr` reservan una plaza antes de ejecutar el programa. Si no hay plazas, el bucle devuelve `iox.ErrWouldBlock` sin evaluarlo. En caso de éxito, `done` distingue un resultado inmediato de una operación en la cola local. Use `SubmitSuspension` para transferir una suspensión existente. Si la llamada devuelve un error, la suspensión sigue en poder de quien hizo la llamada.
 
-En este [ejemplo](example_test.go#L95), el bucle tiene dos plazas y el [backend aritmético](example_test.go#L15) solo puede guardar una respuesta. El fragmento usa `add` y `queuedArithmetic` de ese archivo. En la primera ronda, el bucle ofrece ambas sumas al backend, que acepta la primera y rechaza la segunda.
+En este [ejemplo](example_test.go#L95), el bucle tiene dos plazas y el [backend aritmético](example_test.go#L43) solo puede guardar una respuesta. El fragmento usa `add` y `queuedArithmetic` de ese archivo. En la primera ronda, el bucle ofrece ambas sumas al backend, que acepta la primera y rechaza la segunda.
 
 ```go
 backend := &queuedArithmetic{}

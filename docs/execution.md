@@ -20,7 +20,23 @@ These columns describe different calls. A direct dispatch failure leaves the ope
 
 Wrapped errors follow `iox.Classify`. WouldBlock takes precedence when both signals match. On a blocked dispatch, the dispatcher keeps all operands and partial progress. `Exec` and `ExecExpr` retry with adaptive backoff and panic on dispatch failure. For manual stepping, keep the returned suspension after each attempt. A successful reply may lead to another operation.
 
-The [write session](../write_session_example_test.go) tracks writability and peer permission with `tempo.Both`. On events for its route, it checks both with `cove.CheckSuspension` before dispatch. After a partial write, the caller keeps the suspension and the dispatcher saves the byte offset. If the peer revokes permission, the next writable event leaves the suffix pending. Permission must hold through dispatch and resumption.
+The [write session](../write_session_example_test.go) tracks writability and peer permission with `tempo.Both`. On events for its route, it pairs the observation with the pending write using `step.Observe` and checks both conditions with `view.PendingIf` before dispatch. After a partial write, the caller keeps the suspension and the dispatcher saves the byte offset. If the peer revokes permission, the next writable event leaves the suffix pending. Permission must hold through dispatch and resumption.
+
+## Application errors
+
+`ExecError` and `ExecErrorExpr` wrap a normal result in `Right`, even when the result is itself a `kont.Either`. A matching throw ends the computation with `Left(reason)`.
+
+For manual execution, `StepError` suspends at the first operation, including a throw. The suspension wraps a normal return in `Right` even if you resume it directly. Use `AdvanceError` to interpret error operations. A matching throw consumes the suspension and returns `Left(reason)` with a nil dispatch error. Read the result only when there is no successor.
+
+A custom `DispatchError` chooses how to finish the operation. In `ExecError` and `ExecErrorExpr`, matching operations share one `kont.ErrorContext` per run. Each `AdvanceError` call supplies a fresh context to a matching operation. Returning a terminal answer leaves the context as the operation set it. For example, returning `Left(reason)` with `HasErr` clear ends the computation and keeps `HasErr` clear.
+
+| Decision | Effect |
+|---|---|
+| Set `HasErr` | Stop with `Left(Err)` regardless of the returned pair. |
+| Return `(reply, true)` with `HasErr` clear | Resume once with the reply, which may be nil. |
+| Return `(answer, false)` with `HasErr` clear | Discard the continuation and return the supplied `Either`. A nil answer gives `Left` of the zero error value. |
+
+In `ExecError`, a `kont.Shift` body sees the wrapped answer when its continuation completes. A `kont.Suspend` or `kont.Shift` body that skips the continuation can supply the final `Either` directly. A bare nil from that body means `Right` of the zero result, as in `kont.RunError`.
 
 ## One-shot computations
 

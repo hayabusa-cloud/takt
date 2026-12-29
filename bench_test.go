@@ -169,18 +169,24 @@ func BenchmarkStepErrorPure(b *testing.B) {
 }
 
 func BenchmarkStepErrorBindChain(b *testing.B) {
-	var expr kont.Expr[int] = kont.ExprReturn(0)
+	// Bind on a completed expression runs immediately. Start with an operation
+	// so the reply drives all ten callbacks inside the timed loop.
+	expr := kont.ExprPerform(echoOp{})
 	for range 10 {
 		expr = kont.ExprBind(expr, func(v int) kont.Expr[int] {
 			return kont.ExprReturn(v + 1)
 		})
 	}
 
-	b.ResetTimer()
+	b.ReportAllocs()
 	for b.Loop() {
-		res, _ := takt.StepError[string, int](expr)
-		if !res.IsRight() {
-			b.Fatal("unexpected result")
+		_, pending := takt.StepError[string](expr)
+		if pending == nil {
+			b.Fatal("expected a pending operation")
+		}
+		result, next := pending.Resume(32)
+		if next != nil || result != kont.Right[string](42) {
+			b.Fatalf("Resume = (%v, %v), want (Right(42), nil)", result, next)
 		}
 	}
 }
@@ -197,5 +203,47 @@ func BenchmarkExecErrorExpr(b *testing.B) {
 		if !res.IsRight() {
 			b.Fatal("unexpected result")
 		}
+	}
+}
+
+func BenchmarkExecErrorPrebuilt(b *testing.B) {
+	d := &testDispatcher{value: 42}
+	b.Run("large-throw", func(b *testing.B) {
+		m := kont.ExprThrowError[string, [4096]byte]("stop")
+		b.ReportAllocs()
+		for b.Loop() {
+			if err, ok := takt.ExecErrorExpr[string](d, m).GetLeft(); !ok || err != "stop" {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("closure", func(b *testing.B) {
+		m := kont.Perform(echoOp{})
+		b.ReportAllocs()
+		for b.Loop() {
+			if got := takt.ExecError[string](d, m); got != kont.Right[string](42) {
+				b.Fatal(got)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		expr kont.Expr[int]
+		want kont.Either[string, int]
+	}{
+		{"return", kont.ExprReturn(42), kont.Right[string](42)},
+		{"perform", kont.ExprPerform(echoOp{}), kont.Right[string](42)},
+		{"throw", kont.ExprThrowError[string, int]("stop"), kont.Left[string, int]("stop")},
+		{"exit", kont.ExprMap(kont.ExprPerform(errorExit{}), func(error) int { return 42 }), kont.Left[string, int]("")},
+		{"right", kont.ExprMap(kont.ExprPerform(errorExit{value: kont.Right[string](1 << 20)}), func(error) int { return 42 }), kont.Right[string](1 << 20)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := takt.ExecErrorExpr[string](d, tc.expr); got != tc.want {
+					b.Fatal(got)
+				}
+			}
+		})
 	}
 }

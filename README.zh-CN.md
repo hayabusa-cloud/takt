@@ -89,12 +89,12 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 
 ### 重试前的权限检查
 
-套接字可写时可以尝试写入，但对端可能已经撤销了许可。[带权限检查的写入示例](write_session_example_test.go#L133)使用 [tempo](https://code.hybscloud.com/tempo) 跟踪这两个条件，并在每次尝试前用 [cove](https://code.hybscloud.com/cove) 检查它们。
+对端撤销许可后，套接字仍可能再次变为可写。[带权限检查的写入示例](write_session_example_test.go#L133)用 [tempo](https://code.hybscloud.com/tempo) 跟踪这两个条件。每次尝试前，用 [cove/step](https://code.hybscloud.com/cove) 的 [`step.Observe`](write_session_example_test.go#L117) 将最新的观测结果与挂起的写入操作配对。
 
 | 事件 | 操作 | 缓冲区内容 |
 |---|---|---|
 | 对端已授权，套接字可写 | `AdvanceSuspension` 尝试写入，返回 `iox.ErrWouldBlock` | `"pi"` |
-| 对端撤销许可，缓冲区清空，套接字再次可写 | `CheckSuspension` 检查未通过，保留原挂起对象 | `""` |
+| 对端撤销许可，缓冲区清空，套接字再次可写 | `view.PendingIf` 返回 `false`，保留原挂起对象 | `""` |
 | 对端重新授权 | 推进检查通过的视图，在 `next.Suspension == nil` 时使用结果 | `"ng"` |
 
 从检查通过到调度和恢复计算结束，都要确保条件仍然成立。一次尝试受阻后，重试前应根据最新状态重新检查。
@@ -135,7 +135,7 @@ fmt.Println(reason, ok, next == nil, err)
 denied true true <nil>
 ```
 
-抛出错误后，计算以 `Left("denied")` 结束。写入逻辑没有运行，因此调度错误为 nil。
+`StepError` 在抛出错误的操作处挂起计算。`AdvanceError` 返回 `Left("denied")`。写入逻辑没有运行，因此调度错误为 nil。
 
 ## 事件循环
 
@@ -143,7 +143,7 @@ denied true true <nil>
 
 为 `NewLoop` 指定正容量。`Loop.Submit` 和 `SubmitExpr` 在运行程序前先预留一个槽位。如果槽位已满，循环直接返回 `iox.ErrWouldBlock`，程序尚未执行。提交成功后，`done` 为真表示程序已立即返回结果，为假表示操作已在本地排队。若要移交已有的挂起对象，调用 `SubmitSuspension`。如果调用返回错误，挂起对象仍归调用方所有。
 
-在这个[示例](example_test.go#L95)中，循环有两个槽位，而[加法后端](example_test.go#L15)只能暂存一个应答。下面的代码使用该文件中的 `add` 和 `queuedArithmetic`。第一次轮询时，循环向后端提交两个加法操作。后端接受第一个，拒绝第二个。
+在这个[示例](example_test.go#L95)中，循环有两个槽位，而[加法后端](example_test.go#L43)只能暂存一个应答。下面的代码使用该文件中的 `add` 和 `queuedArithmetic`。第一次轮询时，循环向后端提交两个加法操作。后端接受第一个，拒绝第二个。
 
 ```go
 backend := &queuedArithmetic{}

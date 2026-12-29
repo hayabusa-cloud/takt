@@ -37,6 +37,10 @@ dispatch or cost equivalence. Completion-slab providers remain cold interfaces.
 | `DispatchControl` | Structural stepping across nil, semantic sentinels, ordinary failure, wrapped errors and overlapping sentinels. Error construction is outside timing. |
 | `GuardedWriteRetry` | One writable wake for a pending write against a full in-memory send buffer. Includes the route match, `tempo.Both` updates, `cove` check and refused dispatch. |
 | `AdvanceErrorRefusal` | Retry one retained capture on WouldBlock or failure. Construction and disposal occur outside timing. |
+| `StepErrorPure` | Read a completed expression as `Right` without suspending. |
+| `StepErrorBindChain` | Suspend at one operation and resume it directly. The reply passes through ten prebuilt binds before returning `Right`. |
+| `ExecErrorPrebuilt` | Run a reusable closure or expression. Expression cases cover a completed value, one dispatcher reply, throws with two result sizes and custom nil and `Right` answers. |
+| `ExecErrorExpr` | Build and run an expression with one operation and a bind on every iteration. |
 
 The batch and subscription workloads cover 1, 64, 1,024, 2,048, 8,192 and 32,768
 identities with token strides of 1 and 64. Both subscription workloads also
@@ -74,6 +78,23 @@ refused submissions, `ns/result` for scalar batches, `ns/event` for live stream
 polling, and `ns/route` for admission through retirement. To measure tail
 latency, record individual observations including queueing time at a stated
 offered load.
+
+To isolate error handling, compare the prebuilt cases across revisions.
+The `large-throw` case checks the cost of an unused 4 KiB result. The `right`
+case returns a prebuilt `Right(1 << 20)` from a custom handler. The runner
+keeps the answer intact through continuation disposal.
+The separate `ExecErrorExpr` workload includes construction.
+
+Blocking error runners borrow a private record from a `sync.Pool` and clear
+it on return or panic. A pool miss can allocate. Each run creates its own
+`kont.ErrorContext` on the first matching error operation. Ordinary dispatch
+needs no error context. A completed expression bypasses both steps.
+
+```sh
+GOWORK=off GOMAXPROCS=1 go test -mod=readonly -run '^$' \
+  -bench '^Benchmark(ExecErrorPrebuilt|ExecErrorExpr|StepErrorPure|StepErrorBindChain|AdvanceErrorRefusal)$' \
+  -benchmem -benchtime=200ms -count=10 -timeout=120s .
+```
 
 Inspect the compiled dispatch path and profile one batch size and stride at a time.
 

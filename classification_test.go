@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
@@ -57,14 +57,14 @@ func TestDispatcherWouldBlockClassification(t *testing.T) {
 			})
 			t.Run("contextual", func(t *testing.T) {
 				d := &classificationDispatcher{control: tc.control}
-				_, s := cove.StepExprWith("context", kont.ExprPerform(echoOp{}))
+				_, s := step.StartExpr("context", kont.ExprPerform(echoOp{}))
 				defer s.Suspension.Discard()
 				value, retry, err := takt.AdvanceSuspension(d, s)
-				if value != 0 || retry.Suspension != s.Suspension || retry.Ask() != s.Ask() || err != tc.control {
+				if value != 0 || retry.Suspension != s.Suspension || retry.Ctx != s.Ctx || err != tc.control {
 					t.Fatal("would-block changed the contextual frontier")
 				}
 				value, next, err := takt.AdvanceSuspension(d, retry)
-				if err != nil || next.Suspension != nil || next.Ask() != s.Ask() || value != 42 || d.calls != 2 {
+				if err != nil || next.Suspension != nil || next.Ctx != s.Ctx || value != 42 || d.calls != 2 {
 					t.Fatal("retained contextual frontier did not receive reply")
 				}
 			})
