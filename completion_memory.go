@@ -136,7 +136,7 @@ func (h *HeapMemory) Release(buf []Completion) {
 // iobuf's lock-free MPMC pool ([iobuf.BoundedPool]). Requests up to
 // [DefaultCompletionBufSize] reuse the default slab shape. Pool exhaustion
 // allocates an extra default-sized slab; larger requests allocate exact-size
-// slabs. [Release] does not retain these overflow slabs. Pool capacity bounds
+// slabs. [BoundedMemory.Release] drops overflow slabs. Pool capacity bounds
 // retained pooled storage, not total live allocations.
 // A BoundedMemory must not be copied after first use.
 type BoundedMemory struct {

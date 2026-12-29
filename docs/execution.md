@@ -20,7 +20,9 @@ These columns describe different calls. A direct dispatch failure leaves the ope
 
 Wrapped errors follow `iox.Classify`. WouldBlock takes precedence when both signals match. On a blocked dispatch, the dispatcher keeps all operands and partial progress. `Exec` and `ExecExpr` retry with adaptive backoff and panic on dispatch failure. For manual stepping, keep the returned suspension after each attempt. A successful reply may lead to another operation.
 
-The [write session](../write_session_example_test.go) tracks writability and peer permission with `tempo.Both`. On events for its route, it pairs the observation with the pending write using `step.Observe` and checks both conditions with `view.PendingIf` before dispatch. After a partial write, the caller keeps the suspension and the dispatcher saves the byte offset. If the peer revokes permission, the next writable event leaves the suffix pending. Permission must hold through dispatch and resumption.
+The [write session](../write_session_example_test.go) tracks writability and peer permission with `tempo.Both`. On events for its route, it pairs the observation with the pending write using `step.Observe` and checks both conditions with `view.PendingIf` before dispatch. If the peer revokes permission, the next writable event leaves the suffix pending. Permission must hold through dispatch and resumption.
+
+After a partial write, the caller keeps the suspension and the dispatcher records the accepted byte count on that write's `writeMessage`. Retrying the suspension continues at that offset. Calling `Discard` skips the continuation and leaves the accepted bytes in the buffer. Give each new write a fresh `writeMessage` so it starts at byte zero.
 
 ## Application errors
 
@@ -28,7 +30,11 @@ The [write session](../write_session_example_test.go) tracks writability and pee
 
 For manual execution, `StepError` suspends at the first operation, including a throw. The suspension wraps a normal return in `Right` even if you resume it directly. Use `AdvanceError` to interpret error operations. A matching throw consumes the suspension and returns `Left(reason)` with a nil dispatch error. Read the result only when there is no successor.
 
-A custom `DispatchError` chooses how to finish the operation. In `ExecError` and `ExecErrorExpr`, matching operations share one `kont.ErrorContext` per run. Each `AdvanceError` call supplies a fresh context to a matching operation. Returning a terminal answer leaves the context as the operation set it. For example, returning `Left(reason)` with `HasErr` clear ends the computation and keeps `HasErr` clear.
+In `ExecError` and `ExecErrorExpr`, matching operations that reach the same handler share one `kont.ErrorContext` per run. Each `AdvanceError` call supplies a fresh context to a matching operation.
+
+`kont.CatchError` runs its body and recovery in separate calls to `kont.RunError`. Each has its own error context. Handle other effects inside the body or recovery. An unhandled operation there panics before the outer dispatcher can see it.
+
+A custom `DispatchError` chooses how to finish the operation. Returning a terminal answer leaves the context as the operation set it. For example, returning `Left(reason)` with `HasErr` clear ends the computation and keeps `HasErr` clear.
 
 | Decision | Effect |
 |---|---|

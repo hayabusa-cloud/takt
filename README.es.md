@@ -27,29 +27,29 @@ Se necesita Go 1.27 o posterior. Los ejemplos usan `fmt`, `code.hybscloud.com/io
 
 ## Ejecución paso a paso
 
-Un `Dispatcher` intenta ejecutar una operación por llamada. En este [ejemplo de escritura en memoria](write_session_example_test.go#L52), `kont.Phantom[int]` declara el tipo de la respuesta. El búfer atiende una sola escritura pendiente a la vez, por lo que basta con guardar la posición del primer byte que queda por escribir.
+Un `Dispatcher` intenta ejecutar una operación por llamada. En este [ejemplo de escritura en memoria](write_session_example_test.go#L52), `kont.Phantom[int]` declara el tipo de la respuesta. Cree un `writeMessage` para cada escritura. El despachador guarda en él la posición del siguiente byte que debe escribir.
 
 ```go
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
+type sendBuffer struct {
+	data []byte
+}
+
 func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
 		return nil, iox.ErrWouldBlock
 	}
-	b.offset = 0
-	return len(text), nil
+	return w.offset, nil
 }
 ```
 
@@ -57,7 +57,7 @@ Al llamar a `Step` con una expresión `kont.Expr`, el cálculo avanza hasta que 
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 2)}
-_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 _, next, err := takt.Advance(buf, pending)
 fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -72,7 +72,9 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 "ng" total=4 done=true err=<nil>
 ```
 
-La primera llamada devuelve la suspensión original. La segunda la consume y devuelve nil en lugar de una nueva suspensión. **El resultado es definitivo cuando la suspensión devuelta es nil.** Incluso si el despacho tiene éxito, puede quedar otra operación pendiente, como en el [ejemplo de las dos sumas](example_test.go#L27). Conserve el puntero devuelto y llame a `Discard` si decide abandonar el cálculo pendiente.
+La primera llamada devuelve la suspensión original. La segunda la consume y devuelve nil en lugar de una nueva suspensión. **El resultado es definitivo cuando la suspensión devuelta es nil.** Incluso si el despacho tiene éxito, puede quedar otra operación pendiente, como en el [ejemplo de las dos sumas](example_test.go#L27).
+
+Conserve el puntero devuelto y llame a `Discard` si decide abandonar el cálculo pendiente. Si abandona la escritura tras la primera llamada, `"pi"` permanece en el búfer. La siguiente escritura comienza con el primer byte de su propio mensaje.
 
 ### Resultados del despacho
 
@@ -105,8 +107,8 @@ Si el código que llama puede esperar, `Exec` ejecuta un `kont.Eff` basado en ci
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 4)}
-fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
-fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(takt.Exec(buf, kont.Perform(&writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(&writeMessage{text: "ng"})))
 fmt.Println(string(buf.data))
 ```
 

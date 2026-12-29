@@ -27,29 +27,29 @@ The package requires Go 1.27 or later. The examples use `fmt`, `code.hybscloud.c
 
 ## Stepping
 
-A `Dispatcher` attempts one operation per call. In this [in-memory writer](write_session_example_test.go#L52), `kont.Phantom[int]` declares the reply type. The buffer handles one pending write at a time, so a single offset marks the next byte to write.
+A `Dispatcher` attempts one operation per call. In this [in-memory writer](write_session_example_test.go#L52), `kont.Phantom[int]` declares the reply type. Give each write a fresh `writeMessage`. The dispatcher saves the byte offset there between attempts.
 
 ```go
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
+type sendBuffer struct {
+	data []byte
+}
+
 func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
 		return nil, iox.ErrWouldBlock
 	}
-	b.offset = 0
-	return len(text), nil
+	return w.offset, nil
 }
 ```
 
@@ -57,7 +57,7 @@ Call `Step` on a `kont.Expr` to run it until it returns a result or suspends. Ea
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 2)}
-_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 _, next, err := takt.Advance(buf, pending)
 fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -72,7 +72,9 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 "ng" total=4 done=true err=<nil>
 ```
 
-The first call returns the original suspension. The second call consumes it and returns a nil successor. **Use the result when the successor is nil.** Even a successful dispatch can leave another operation pending, as in the [two additions](example_test.go#L27). Keep the pointer to any pending suspension and call `Discard` if you abandon it.
+The first call returns the original suspension. The second call consumes it and returns a nil successor. **Use the result when the successor is nil.** Even a successful dispatch can leave another operation pending, as in the [two additions](example_test.go#L27).
+
+Keep the pointer to any pending suspension and call `Discard` if you abandon it. Discarding the write after the first call leaves `"pi"` in the buffer. A new write starts at the beginning of its own message.
 
 ### Dispatch outcomes
 
@@ -105,8 +107,8 @@ When the caller can wait, `Exec` runs a closure-based `kont.Eff` and `ExecExpr` 
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 4)}
-fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
-fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(takt.Exec(buf, kont.Perform(&writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(&writeMessage{text: "ng"})))
 fmt.Println(string(buf.data))
 ```
 

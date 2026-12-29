@@ -180,6 +180,26 @@ func TestAdvanceSuspensionWouldBlockReturnsObservedSuspension(t *testing.T) {
 	}
 }
 
+func TestWriteAfterDiscard(t *testing.T) {
+	buf := &sendBuffer{data: make([]byte, 0, 2)}
+	_, first := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
+	_, pending, err := takt.Advance(buf, first)
+	if !iox.IsWouldBlock(err) || pending != first {
+		t.Fatalf("first write: same suspension=%t err=%v", pending == first, err)
+	}
+	pending.Discard()
+	if string(buf.data) != "pi" {
+		t.Fatalf("buffer after discard = %q, want pi", buf.data)
+	}
+
+	buf.data = buf.data[:0] // Drain the accepted prefix.
+	_, second := takt.Step(kont.ExprPerform(&writeMessage{text: "ok"}))
+	n, next, err := takt.Advance(buf, second)
+	if err != nil || next != nil || n != 2 || string(buf.data) != "ok" {
+		t.Fatalf("new write: n=%d done=%t err=%v buffer=%q", n, next == nil, err, buf.data)
+	}
+}
+
 func TestGuardedWriteRetry(t *testing.T) {
 	route := takt.NewRouteID(3, 7)
 	for _, tc := range []struct {

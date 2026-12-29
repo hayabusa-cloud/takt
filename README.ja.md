@@ -27,29 +27,29 @@ Go 1.27 以降が必要です。例では `fmt`、`code.hybscloud.com/iox`、`co
 
 ## ステップ実行
 
-`Dispatcher` は呼び出しごとに 1 つの操作を試みます。この[メモリ上の書き込み例](write_session_example_test.go#L52)では、`kont.Phantom[int]` で応答の型を宣言します。バッファが一度に扱う書き込みは 1 件だけなので、受け入れた範囲を 1 つのオフセットで記録できます。
+`Dispatcher` は呼び出しごとに 1 つの操作を試みます。この[メモリ上の書き込み例](write_session_example_test.go#L52)では、`kont.Phantom[int]` で応答の型を宣言します。書き込みごとに新しい `writeMessage` を用意します。ディスパッチャは次に書き込むバイトの位置をそこに記録します。
 
 ```go
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
+type sendBuffer struct {
+	data []byte
+}
+
 func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
 		return nil, iox.ErrWouldBlock
 	}
-	b.offset = 0
-	return len(text), nil
+	return w.offset, nil
 }
 ```
 
@@ -57,7 +57,7 @@ func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 2)}
-_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 _, next, err := takt.Advance(buf, pending)
 fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -72,7 +72,9 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 "ng" total=4 done=true err=<nil>
 ```
 
-1 回目は元の中断オブジェクトが返ります。2 回目でそのオブジェクトを消費すると、後続の操作がないため nil が返ります。**後続が nil のときに計算結果が確定します。** ディスパッチに成功しても、[2 回の加算の例](example_test.go#L27)のように次の操作が残ることがあります。返されたポインタを保持し、途中で計算を打ち切るときは `Discard` を呼んでください。
+1 回目は元の中断オブジェクトが返ります。2 回目でそのオブジェクトを消費すると、後続の操作がないため nil が返ります。**後続が nil のときに計算結果が確定します。** ディスパッチに成功しても、[2 回の加算の例](example_test.go#L27)のように次の操作が残ることがあります。
+
+返されたポインタを保持し、途中で計算を打ち切るときは `Discard` を呼んでください。1 回目の呼び出しの後で書き込みを打ち切っても、`"pi"` はバッファに残ります。次の書き込みは新しいメッセージの先頭から始まります。
 
 ### ディスパッチの結果
 
@@ -105,8 +107,8 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 4)}
-fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
-fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(takt.Exec(buf, kont.Perform(&writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(&writeMessage{text: "ng"})))
 fmt.Println(string(buf.data))
 ```
 

@@ -27,29 +27,29 @@ Go 1.27 ou une version ultérieure est nécessaire. Les exemples utilisent `fmt`
 
 ## Exécution pas à pas
 
-Un répartiteur `Dispatcher` tente d’exécuter une opération par appel. Dans cet [exemple d’écriture en mémoire](write_session_example_test.go#L52), `kont.Phantom[int]` déclare le type de la réponse. Le tampon ne traite qu’une écriture à la fois. Il suffit donc de mémoriser la position du premier octet qui reste à écrire.
+Un répartiteur `Dispatcher` tente d’exécuter une opération par appel. Dans cet [exemple d’écriture en mémoire](write_session_example_test.go#L52), `kont.Phantom[int]` déclare le type de la réponse. Créez un `writeMessage` pour chaque écriture. Le répartiteur y mémorise la position du prochain octet à écrire.
 
 ```go
 type writeMessage struct {
 	kont.Phantom[int]
-	text string
-}
-
-type sendBuffer struct {
-	data   []byte
+	text   string
 	offset int
 }
 
+type sendBuffer struct {
+	data []byte
+}
+
 func (b *sendBuffer) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	text := op.(writeMessage).text
-	n := min(len(text)-b.offset, cap(b.data)-len(b.data))
-	b.data = append(b.data, text[b.offset:b.offset+n]...)
-	b.offset += n
-	if b.offset < len(text) {
+	w := op.(*writeMessage)
+	remaining := w.text[w.offset:]
+	n := min(len(remaining), cap(b.data)-len(b.data))
+	b.data = append(b.data, remaining[:n]...)
+	w.offset += n
+	if w.offset < len(w.text) {
 		return nil, iox.ErrWouldBlock
 	}
-	b.offset = 0
-	return len(text), nil
+	return w.offset, nil
 }
 ```
 
@@ -57,7 +57,7 @@ Un appel à `Step` sur une expression `kont.Expr` fait avancer le calcul jusqu�
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 2)}
-_, pending := takt.Step(kont.ExprPerform(writeMessage{text: "ping"}))
+_, pending := takt.Step(kont.ExprPerform(&writeMessage{text: "ping"}))
 
 _, next, err := takt.Advance(buf, pending)
 fmt.Printf("%q blocked=%t same=%t\n", buf.data, iox.IsWouldBlock(err), next == pending)
@@ -72,7 +72,9 @@ fmt.Printf("%q total=%d done=%t err=%v\n", buf.data, n, next == nil, err)
 "ng" total=4 done=true err=<nil>
 ```
 
-Le premier appel renvoie la suspension initiale. Le second la consomme et renvoie nil à la place de la suspension suivante. **Le résultat est définitif quand la suspension renvoyée est nil.** Même si l’opération réussit, une autre peut rester en attente, comme dans [l’exemple des deux additions](example_test.go#L27). Conservez le pointeur renvoyé et appelez `Discard` si vous abandonnez le calcul en attente.
+Le premier appel renvoie la suspension initiale. Le second la consomme et renvoie nil à la place de la suspension suivante. **Le résultat est définitif quand la suspension renvoyée est nil.** Même si l’opération réussit, une autre peut rester en attente, comme dans [l’exemple des deux additions](example_test.go#L27).
+
+Conservez le pointeur renvoyé et appelez `Discard` si vous abandonnez le calcul en attente. Si vous abandonnez l’écriture après le premier appel, `"pi"` reste dans le tampon. L’écriture suivante commence au premier octet de son propre message.
 
 ### Résultats du répartiteur
 
@@ -105,8 +107,8 @@ Si l’appelant peut attendre, `Exec` exécute un `kont.Eff` composé de fermetu
 
 ```go
 buf := &sendBuffer{data: make([]byte, 0, 4)}
-fmt.Println(takt.Exec(buf, kont.Perform(writeMessage{text: "pi"})))
-fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(writeMessage{text: "ng"})))
+fmt.Println(takt.Exec(buf, kont.Perform(&writeMessage{text: "pi"})))
+fmt.Println(takt.ExecExpr(buf, kont.ExprPerform(&writeMessage{text: "ng"})))
 fmt.Println(string(buf.data))
 ```
 
