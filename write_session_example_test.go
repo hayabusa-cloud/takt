@@ -7,7 +7,7 @@ package takt_test
 import (
 	"fmt"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
@@ -114,13 +114,13 @@ func (s *writeSession) onEvent(route takt.RouteID, e writeEvent) (n int, done bo
 		return 0, false, nil
 	}
 	s.state = s.state.Step(e)
-	checked, ok := cove.CheckSuspension(s.state.Observe(), s.pending, func(obs tempo.Pair[bool, bool]) bool {
+	view := step.Observe(s.state.Observe(), s.pending)
+	if !view.PendingIf(func(obs tempo.Pair[bool, bool]) bool {
 		return obs.Left && obs.Right
-	})
-	if !ok {
+	}) {
 		return 0, false, nil
 	}
-	n, next, err := takt.AdvanceSuspension(&s.buffer, checked)
+	n, next, err := takt.AdvanceSuspension(&s.buffer, view)
 	s.pending = next.Suspension
 	if iox.IsWouldBlock(err) {
 		s.state = s.state.Step(socketBlocked)

@@ -89,12 +89,12 @@ The dispatcher retains partial progress whenever it cannot deliver a reply. An o
 
 ### Permission to retry
 
-A writable socket allows a write attempt. The peer may have revoked permission in the meantime. The [guarded write](write_session_example_test.go#L133) uses [tempo](https://code.hybscloud.com/tempo) to track both conditions and [cove](https://code.hybscloud.com/cove) to check them before each attempt.
+A socket can become writable after the peer has revoked permission. The [guarded write](write_session_example_test.go#L133) tracks both conditions with [tempo](https://code.hybscloud.com/tempo). Before each attempt, [`step.Observe`](write_session_example_test.go#L117) from [cove/step](https://code.hybscloud.com/cove) pairs the latest observation with the pending write.
 
 | Event | Action | Bytes in the buffer |
 |---|---|---|
 | Permission granted and socket writable | `AdvanceSuspension` attempts the write and returns `iox.ErrWouldBlock` | `"pi"` |
-| Permission revoked, buffer drained, socket writable again | Keep the original suspension when `CheckSuspension` returns false | `""` |
+| Permission revoked, buffer drained, socket writable again | `view.PendingIf` returns `false`, so keep the original suspension | `""` |
 | Permission restored | Advance the checked view and use the result when `next.Suspension == nil` | `"ng"` |
 
 Keep the checked conditions valid through dispatch and resumption. After a blocked attempt, check again with the latest observation.
@@ -135,7 +135,7 @@ fmt.Println(reason, ok, next == nil, err)
 denied true true <nil>
 ```
 
-The throw ends the computation with `Left("denied")`. The dispatch error is nil because the writer never ran.
+`StepError` suspends at the throw. `AdvanceError` returns `Left("denied")` with a nil dispatch error because the writer never ran.
 
 ## Event loop
 
@@ -143,7 +143,7 @@ In the *Proactor* pattern, a backend accepts a request and reports its completio
 
 Give `NewLoop` a positive capacity. `Loop.Submit` and `SubmitExpr` reserve a slot before running the program. A full loop returns `iox.ErrWouldBlock` without evaluating it. On success, `done` distinguishes an immediate result from a locally queued operation. To transfer an existing suspension, use `SubmitSuspension`. The caller retains it on any error.
 
-In this [example](example_test.go#L95), the loop has two slots and the [arithmetic backend](example_test.go#L15) can hold one reply. The snippet uses `add` and `queuedArithmetic` from that file. The first poll offers both additions. The backend accepts the first and refuses the second.
+In this [example](example_test.go#L95), the loop has two slots and the [arithmetic backend](example_test.go#L43) can hold one reply. The snippet uses `add` and `queuedArithmetic` from that file. The first poll offers both additions. The backend accepts the first and refuses the second.
 
 ```go
 backend := &queuedArithmetic{}

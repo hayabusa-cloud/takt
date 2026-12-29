@@ -24,11 +24,12 @@
 // any partial progress. Advance returns the dispatch error unchanged.
 // WouldBlock takes precedence when a wrapped error matches both signals.
 //
-// Use [AdvanceSuspension] with a [code.hybscloud.com/cove.SuspensionView]
+// Use [AdvanceSuspension] with a [code.hybscloud.com/cove/step.View]
 // to carry context across a step. For example, track writability and peer
-// permission with [code.hybscloud.com/tempo.Both]. Check both with
-// [code.hybscloud.com/cove.CheckSuspension] before each attempt and protect
-// the checked conditions through dispatch and resumption.
+// permission with [code.hybscloud.com/tempo.Both]. Pair a fresh observation
+// with the pending operation using [code.hybscloud.com/cove/step.Observe].
+// Check both conditions with [code.hybscloud.com/cove/step.View.PendingIf]
+// before each attempt and keep them valid through dispatch and resumption.
 //
 // When the caller can wait, [Exec] runs a kont.Eff and [ExecExpr] runs a
 // kont.Expr. Both retry WouldBlock with adaptive backoff and panic on
@@ -36,9 +37,10 @@
 // Copies of a pending reified expression share a single invocation.
 //
 // [ExecError] and [ExecErrorExpr] handle matching error effects before
-// dispatch and return a [code.hybscloud.com/kont.Either]. For manual
-// execution, pair [StepError] with [AdvanceError]. A normal return produces
-// Right. A matching Throw produces Left and ends the computation.
+// dispatch and return a [code.hybscloud.com/kont.Either]. A normal return
+// produces Right. For manual execution, [StepError] suspends even at a
+// [code.hybscloud.com/kont.Throw]. [AdvanceError] handles a matching throw
+// by discarding the suspension and returning Left.
 //
 // # One reply per request
 //

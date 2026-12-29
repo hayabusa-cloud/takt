@@ -89,12 +89,12 @@ Tant qu’il ne peut pas fournir de réponse, le répartiteur conserve la trace 
 
 ### Autorisation de réessayer
 
-Même si le socket est de nouveau prêt pour l’écriture, le pair a pu retirer son autorisation entre-temps. L’[exemple d’écriture sous condition](write_session_example_test.go#L133) utilise [tempo](https://code.hybscloud.com/tempo) pour suivre ces deux conditions et [cove](https://code.hybscloud.com/cove) pour les vérifier avant chaque tentative.
+Le socket peut redevenir prêt pour l’écriture après que le pair a retiré son autorisation. L’[exemple d’écriture sous condition](write_session_example_test.go#L133) suit ces deux conditions avec [tempo](https://code.hybscloud.com/tempo). Avant chaque tentative, [`step.Observe`](write_session_example_test.go#L117) de [cove/step](https://code.hybscloud.com/cove) associe la dernière observation à l’écriture en attente.
 
 | Événement | Action | Contenu du tampon |
 |---|---|---|
 | Le pair donne son accord et le socket est prêt | `AdvanceSuspension` tente l’écriture et renvoie `iox.ErrWouldBlock` | `"pi"` |
-| Le pair retire son accord, le tampon se vide et le socket est de nouveau prêt | Conserver la suspension initiale quand le contrôle de `CheckSuspension` échoue | `""` |
+| Le pair retire son accord, le tampon se vide et le socket est de nouveau prêt | `view.PendingIf` renvoie `false`, on conserve donc la suspension initiale | `""` |
 | Le pair donne à nouveau son accord | Avancer avec la vue validée et utiliser le résultat lorsque `next.Suspension == nil` | `"ng"` |
 
 Les conditions vérifiées doivent rester valides pendant l’exécution de l’opération et la reprise du calcul. Après un blocage, vérifiez-les de nouveau à partir de l’état le plus récent.
@@ -135,7 +135,7 @@ fmt.Println(reason, ok, next == nil, err)
 denied true true <nil>
 ```
 
-L’erreur met fin au calcul avec `Left("denied")`. L’erreur de répartition vaut nil puisque le code d’écriture n’a jamais été appelé.
+`StepError` suspend le calcul sur l’opération qui lève l’erreur. `AdvanceError` renvoie `Left("denied")` avec une erreur de répartition nulle puisque le code d’écriture n’a jamais été appelé.
 
 ## Boucle d’événements
 
@@ -143,7 +143,7 @@ L’erreur met fin au calcul avec `Left("denied")`. L’erreur de répartition v
 
 Indiquez une capacité strictement positive à `NewLoop`. `Loop.Submit` et `SubmitExpr` réservent une place avant d’exécuter le programme. Si la boucle est pleine, elle renvoie `iox.ErrWouldBlock` sans l’évaluer. En cas de succès, `done` distingue un résultat immédiat d’une opération placée dans la file locale. Pour transférer une suspension existante, utilisez `SubmitSuspension`. L’appelant en garde la responsabilité si l’appel renvoie une erreur.
 
-Dans cet [exemple](example_test.go#L95), la boucle dispose de deux places et le [backend arithmétique](example_test.go#L15) peut conserver une seule réponse. Le code utilise `add` et `queuedArithmetic` définis dans ce fichier. Au premier tour, la boucle propose les deux additions au backend, qui accepte la première et refuse la seconde.
+Dans cet [exemple](example_test.go#L95), la boucle dispose de deux places et le [backend arithmétique](example_test.go#L43) peut conserver une seule réponse. Le code utilise `add` et `queuedArithmetic` définis dans ce fichier. Au premier tour, la boucle propose les deux additions au backend, qui accepte la première et refuse la seconde.
 
 ```go
 backend := &queuedArithmetic{}

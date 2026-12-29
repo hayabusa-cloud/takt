@@ -5,102 +5,174 @@
 package takt
 
 import (
+	"sync"
+
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 )
 
-// dispatcherErrorHandler handles Error and Dispatcher operations.
-// Error operations run before dispatcher operations. Value type for stack allocation.
-type dispatcherErrorHandler[D Dispatcher[D], E, A any] struct {
-	d      D
-	errCtx *kont.ErrorContext[E]
+type errorDispatcher[E any] interface {
+	DispatchError(*kont.ErrorContext[E]) (kont.Resumed, bool)
 }
 
-// Dispatch implements kont.Handler. Error operations run first.
-func (h dispatcherErrorHandler[D, E, A]) Dispatch(op kont.Operation) (kont.Resumed, bool) {
-	// Error operations are handled eagerly.
-	if eop, ok := op.(interface {
-		DispatchError(ctx *kont.ErrorContext[E]) (kont.Resumed, bool)
-	}); ok {
-		v, _ := eop.DispatchError(h.errCtx)
-		if h.errCtx.HasErr {
-			return kont.Left[E, A](h.errCtx.Err), false
-		}
+// dispatchError applies the same resumption rule to blocking and stepped calls.
+func dispatchError[E any](op errorDispatcher[E], ctx *kont.ErrorContext[E]) (kont.Resumed, bool) {
+	v, resume := op.DispatchError(ctx)
+	return v, resume && !ctx.HasErr
+}
+
+func errorAnswer[E, R any](ctx *kont.ErrorContext[E], v kont.Resumed) kont.Either[E, R] {
+	if ctx.HasErr {
+		return kont.Left[E, R](ctx.Err)
+	}
+	return resultOrZero[kont.Either[E, R]](v)
+}
+
+// A handler can stop with a nil answer. Keep the decision and the original
+// answer together until kont has discarded the continuation.
+type errorRun struct {
+	ctx     kont.Erased // *kont.ErrorContext[E] after the first matching operation
+	answer  kont.Resumed
+	stopped bool
+}
+
+var errorRuns = sync.Pool{New: func() any { return new(errorRun) }}
+
+func (r *errorRun) release() {
+	// A custom operation can retain its context. Only reuse the private record.
+	*r = errorRun{}
+	errorRuns.Put(r)
+}
+
+type dispatcherErrorHandler[D Dispatcher[D], E any] struct {
+	d D
+	*errorRun
+}
+
+func newErrorHandler[E any, D Dispatcher[D]](d D) dispatcherErrorHandler[D, E] {
+	return dispatcherErrorHandler[D, E]{d, errorRuns.Get().(*errorRun)}
+}
+
+func (h dispatcherErrorHandler[D, E]) context() *kont.ErrorContext[E] {
+	return h.ctx.(*kont.ErrorContext[E])
+}
+
+func (h dispatcherErrorHandler[D, E]) Dispatch(op kont.Operation) (kont.Resumed, bool) {
+	eop, ok := op.(errorDispatcher[E])
+	if !ok {
+		return dispatchWait(h.d, op), true
+	}
+	if h.ctx == nil {
+		h.ctx = new(kont.ErrorContext[E])
+	}
+	v, resume := dispatchError(eop, h.context())
+	if resume {
 		return v, true
 	}
-	// Non-error operations go through the dispatcher and wait as needed.
-	return dispatchWait(h.d, op), true
+	h.answer, h.stopped = v, true
+	return nil, false
 }
 
 // ExecError runs a [kont.Eff] computation with error handling.
-// It returns Right on success and Left on Throw.
+// A normal return produces Right. A matching [kont.Throw] produces Left.
+//
+// As in [kont.RunError], a body that bypasses its continuation can return
+// a final [kont.Either] directly or nil for Right of the zero value of R.
+// A custom DispatchError can finish with (answer, false), where answer is
+// a [kont.Either] or nil for Left of the zero value of E. A raised error
+// takes precedence over both the reply and the decision to resume. Matching
+// operations share one [kont.ErrorContext] per run. The runner leaves it
+// as the operation set it.
 func ExecError[E any, D Dispatcher[D], R any](d D, m kont.Eff[R]) kont.Either[E, R] {
-	wrapped := kont.Map[kont.Resumed, R, kont.Either[E, R]](m, func(r R) kont.Either[E, R] {
-		return kont.Right[E, R](r)
-	})
-	var ctx kont.ErrorContext[E]
-	h := dispatcherErrorHandler[D, E, R]{d: d, errCtx: &ctx}
-	return kont.Handle(wrapped, h)
+	// A Shift body can inspect its continuation's answer, so wrap it here.
+	body := func(k func(kont.Resumed) kont.Resumed) kont.Resumed {
+		return m(func(r R) kont.Resumed { return k(kont.Right[E](r)) })
+	}
+	h := newErrorHandler[E](d)
+	defer h.release()
+	answer := kont.Handle(body, h)
+	if h.stopped {
+		return errorAnswer[E, R](h.context(), h.answer)
+	}
+	if answer == nil {
+		var zero R
+		return kont.Right[E](zero)
+	}
+	return answer.(kont.Either[E, R])
 }
 
 // ExecErrorExpr is the [kont.Expr] form of [ExecError].
 // It waits on [iox.ErrWouldBlock] via adaptive backoff.
 func ExecErrorExpr[E any, D Dispatcher[D], R any](d D, m kont.Expr[R]) kont.Either[E, R] {
-	wrapped := wrapRight[E, R](m)
-	var ctx kont.ErrorContext[E]
-	h := dispatcherErrorHandler[D, E, R]{d: d, errCtx: &ctx}
-	return kont.HandleExpr(wrapped, h)
+	if isReturnFrame(m.Frame) {
+		return kont.Right[E](m.Value)
+	}
+	h := newErrorHandler[E](d)
+	defer h.release()
+	r := kont.HandleExpr(m, h)
+	if h.stopped {
+		return errorAnswer[E, R](h.context(), h.answer)
+	}
+	return kont.Right[E](r)
+}
+
+func isReturnFrame(frame kont.Frame) bool {
+	switch frame.(type) {
+	case kont.ReturnFrame, *kont.ReturnFrame:
+		return true
+	}
+	return false
 }
 
 // rightFrame wraps a normal return and preserves kont's terminal nil-to-zero rule.
 type rightFrame[E, R any] struct{ kont.ReturnFrame }
 
 func (rightFrame[E, R]) Unwind(value kont.Erased) (kont.Erased, kont.Frame) {
+	return kont.Right[E](resultOrZero[R](value)), kont.ReturnFrame{}
+}
+
+func resultOrZero[R any](value kont.Erased) R {
 	var result R
 	if value != nil {
 		result = value.(R)
 	}
-	return kont.Right[E](result), kont.ReturnFrame{}
+	return result
 }
 
-func wrapRight[E, R any](m kont.Expr[R]) kont.Expr[kont.Either[E, R]] {
-	if _, done := m.Frame.(kont.ReturnFrame); done {
-		return kont.ExprReturn(kont.Right[E](m.Value))
+// StepError returns (Right(result), nil) on completion. At the first operation,
+// including a matching [kont.Throw], it returns (zero, suspension).
+// Use [AdvanceError] to handle the operation.
+func StepError[E, R any](m kont.Expr[R]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]]) {
+	if isReturnFrame(m.Frame) {
+		return kont.Right[E](m.Value), nil
 	}
-	// The first frame of m may read m.Value before it reaches an effect.
+	// Preserve the first frame's input. A direct Resume must still deliver Right.
 	first := kont.AcquireThenFrame()
 	first.Second = kont.Expr[kont.Erased]{Value: m.Value, Frame: m.Frame}
 	first.Next = rightFrame[E, R]{}
-	return kont.ExprSuspend[kont.Either[E, R]](first)
+	return kont.StepExpr(kont.ExprSuspend[kont.Either[E, R]](first))
 }
 
-// StepError evaluates a computation with error support until the first suspension.
-// It returns (Either[E, R], nil) on completion or error, or (zero, suspension) if pending.
-func StepError[E, R any](m kont.Expr[R]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]]) {
-	return kont.StepExpr(wrapRight[E, R](m))
-}
-
-// AdvanceError dispatches the suspended operation.
-// Throw discards the suspension and returns Left; other operations go through
-// the dispatcher with the usual `iox` classification. A nil dispatch error and
-// [iox.ErrMore] resume the suspension; [iox.ErrWouldBlock] and ordinary failure
-// return it unchanged. Wrapped errors follow [iox.Classify].
+// AdvanceError dispatches the suspended operation. Each matching error
+// operation receives a fresh [kont.ErrorContext].
+// A matching Throw or a terminal DispatchError answer discards the suspension
+// and returns the result described by [ExecError]. For dispatcher operations,
+// a nil dispatch error and [iox.ErrMore] resume the suspension.
+// [iox.ErrWouldBlock] and ordinary failure return it unchanged.
+// Wrapped errors follow [iox.Classify].
 func AdvanceError[E any, D Dispatcher[D], R any](d D, susp *kont.Suspension[kont.Either[E, R]]) (kont.Either[E, R], *kont.Suspension[kont.Either[E, R]], error) {
-	// Error operations are handled eagerly.
-	if eop, ok := susp.Op().(interface {
-		DispatchError(ctx *kont.ErrorContext[E]) (kont.Resumed, bool)
-	}); ok {
+	op := susp.Op()
+	if eop, ok := op.(errorDispatcher[E]); ok {
 		var ctx kont.ErrorContext[E]
-		v, _ := eop.DispatchError(&ctx)
-		if ctx.HasErr {
-			susp.Discard()
-			return kont.Left[E, R](ctx.Err), nil, nil
+		v, resume := dispatchError(eop, &ctx)
+		if resume {
+			result, next := susp.Resume(v)
+			return result, next, nil
 		}
-		result, next := susp.Resume(v)
-		return result, next, nil
+		susp.Discard()
+		return errorAnswer[E, R](&ctx, v), nil, nil
 	}
-	// Other operations go through the dispatcher.
-	v, err := d.Dispatch(susp.Op())
+	v, err := d.Dispatch(op)
 	if iox.IsProgress(err) {
 		result, next := susp.Resume(v)
 		return result, next, err

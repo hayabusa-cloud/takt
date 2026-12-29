@@ -8,11 +8,13 @@ import (
 	"errors"
 	"testing"
 
-	"code.hybscloud.com/cove"
+	"code.hybscloud.com/cove/step"
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/kont"
 	"code.hybscloud.com/takt"
 )
+
+var _ takt.SuspensionLike[step.View[string, int], int] = step.View[string, int]{}
 
 func TestStepPure(t *testing.T) {
 	m := kont.ExprReturn[int](42)
@@ -31,6 +33,7 @@ func TestStepEffectful(t *testing.T) {
 	if susp == nil {
 		t.Fatal("expected suspension for effectful computation")
 	}
+	defer susp.Discard()
 	if result != 0 {
 		t.Fatalf("got %d, want 0 (zero value)", result)
 	}
@@ -76,6 +79,7 @@ func TestAdvanceErrMore(t *testing.T) {
 func TestAdvanceWouldBlock(t *testing.T) {
 	m := kont.ExprPerform(echoOp{})
 	_, susp := takt.Step[int](m)
+	defer susp.Discard()
 
 	d := &wouldBlockDispatcher{value: 42, blocksN: 100}
 	result, retrySusp, err := takt.Advance(d, susp)
@@ -93,6 +97,7 @@ func TestAdvanceWouldBlock(t *testing.T) {
 func TestAdvanceFailure(t *testing.T) {
 	m := kont.ExprPerform(echoOp{})
 	_, susp := takt.Step[int](m)
+	defer susp.Discard()
 
 	d := &failDispatcher{}
 	result, retrySusp, err := takt.Advance(d, susp)
@@ -117,13 +122,13 @@ func TestAdvanceSuspensionWithContextPreservesContext(t *testing.T) {
 		})
 	})
 
-	_, step := cove.StepWith("ctx", cont)
-	if step.Suspension == nil {
+	_, pending := step.Start("ctx", cont)
+	if pending.Suspension == nil {
 		t.Fatal("expected suspension")
 	}
 
 	d := &testDispatcher{value: 10}
-	result, next, err := takt.AdvanceSuspension(d, step)
+	result, next, err := takt.AdvanceSuspension(d, pending)
 	if err != nil {
 		t.Fatalf("expected nil error, got %v", err)
 	}
@@ -133,8 +138,8 @@ func TestAdvanceSuspensionWithContextPreservesContext(t *testing.T) {
 	if next.Suspension == nil {
 		t.Fatal("expected next suspension")
 	}
-	if next.Ask() != "ctx" {
-		t.Fatalf("unexpected ctx: %v", next.Ask())
+	if next.Ctx != "ctx" {
+		t.Fatalf("unexpected ctx: %v", next.Ctx)
 	}
 
 	result, done, err := takt.AdvanceSuspension(d, next)
@@ -144,8 +149,8 @@ func TestAdvanceSuspensionWithContextPreservesContext(t *testing.T) {
 	if done.Suspension != nil {
 		t.Fatal("expected completion after second advance")
 	}
-	if done.Ask() != "ctx" {
-		t.Fatalf("unexpected completion ctx: %q", done.Ask())
+	if done.Ctx != "ctx" {
+		t.Fatalf("unexpected completion ctx: %q", done.Ctx)
 	}
 	if result != 20 {
 		t.Fatalf("got %d, want 20", result)
@@ -153,24 +158,25 @@ func TestAdvanceSuspensionWithContextPreservesContext(t *testing.T) {
 }
 
 func TestAdvanceSuspensionWouldBlockReturnsObservedSuspension(t *testing.T) {
-	_, step := cove.StepExprWith("ctx", kont.ExprPerform(echoOp{}))
-	if step.Suspension == nil {
+	_, pending := step.StartExpr("ctx", kont.ExprPerform(echoOp{}))
+	if pending.Suspension == nil {
 		t.Fatal("expected suspension")
 	}
+	defer pending.Suspension.Discard()
 
 	d := &wouldBlockDispatcher{value: 42, blocksN: 1}
-	result, retry, err := takt.AdvanceSuspension(d, step)
+	result, retry, err := takt.AdvanceSuspension(d, pending)
 	if !iox.IsWouldBlock(err) {
 		t.Fatalf("expected ErrWouldBlock, got %v", err)
 	}
 	if result != 0 {
 		t.Fatalf("got %d, want 0 (zero value)", result)
 	}
-	if retry.Suspension != step.Suspension {
+	if retry.Suspension != pending.Suspension {
 		t.Fatal("expected suspension to remain unconsumed")
 	}
-	if retry.Ask() != "ctx" {
-		t.Fatalf("unexpected ctx: %v", retry.Ask())
+	if retry.Ctx != "ctx" {
+		t.Fatalf("unexpected ctx: %v", retry.Ctx)
 	}
 }
 
@@ -247,13 +253,13 @@ func TestAdvanceSuspensionWithContextPreservesContextOnErrMore(t *testing.T) {
 		})
 	})
 
-	_, step := cove.StepWith("ctx", cont)
-	if step.Suspension == nil {
+	_, pending := step.Start("ctx", cont)
+	if pending.Suspension == nil {
 		t.Fatal("expected suspension")
 	}
 
 	d := &errMoreDispatcher{value: 15}
-	result, next, err := takt.AdvanceSuspension(d, step)
+	result, next, err := takt.AdvanceSuspension(d, pending)
 	if !iox.IsMore(err) {
 		t.Fatalf("expected ErrMore, got %v", err)
 	}
@@ -263,8 +269,8 @@ func TestAdvanceSuspensionWithContextPreservesContextOnErrMore(t *testing.T) {
 	if next.Suspension == nil {
 		t.Fatal("expected next suspension")
 	}
-	if next.Ask() != "ctx" {
-		t.Fatalf("unexpected ctx: %v", next.Ask())
+	if next.Ctx != "ctx" {
+		t.Fatalf("unexpected ctx: %v", next.Ctx)
 	}
 
 	result, done, err := takt.AdvanceSuspension(d, next)
@@ -274,17 +280,12 @@ func TestAdvanceSuspensionWithContextPreservesContextOnErrMore(t *testing.T) {
 	if done.Suspension != nil {
 		t.Fatal("expected completion")
 	}
-	if done.Ask() != "ctx" {
-		t.Fatalf("unexpected completion ctx: %q", done.Ask())
+	if done.Ctx != "ctx" {
+		t.Fatalf("unexpected completion ctx: %q", done.Ctx)
 	}
 	if result != 31 {
 		t.Fatalf("got %d, want 31", result)
 	}
-}
-
-func TestSuspensionViewSatisfiesSuspensionLike(t *testing.T) {
-	step := cove.ObserveSuspension("ctx", &kont.Suspension[int]{})
-	var _ takt.SuspensionLike[cove.SuspensionView[string, int], int] = step
 }
 
 func TestFullStepLoop(t *testing.T) {
