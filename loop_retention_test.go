@@ -29,6 +29,9 @@ func TestLoopClearsBorrowedResultsOnReturn(t *testing.T) {
 			if err != nil || len(borrowed) == 0 {
 				t.Fatalf("first batch: %v, %v", borrowed, err)
 			}
+			if cap(borrowed) != len(borrowed) {
+				t.Fatalf("borrowed %d results with capacity %d", len(borrowed), cap(borrowed))
+			}
 			if boundary == "fatal-poll" {
 				_, err = l.Poll()
 			} else {
@@ -43,5 +46,33 @@ func TestLoopClearsBorrowedResultsOnReturn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunKeepsResultsOutOfPollBuffer(t *testing.T) {
+	l := takt.NewLoop[*boundedBackend, *int](&boundedBackend{}, 2, takt.WithMaxCompletions(1))
+	defer l.Drain()
+	var values [3]int
+	submit := func(id int) {
+		t.Helper()
+		m := kont.ExprMap(kont.ExprPerform(numberedOp{id}), func(i int) *int { return &values[i] })
+		if _, done, err := l.SubmitExpr(m); err != nil || done {
+			t.Fatalf("submit %d: done=%v err=%v", id, done, err)
+		}
+	}
+	submit(0)
+	borrowed, err := l.Poll()
+	if err != nil || len(borrowed) != 1 || borrowed[0] != &values[0] {
+		t.Fatalf("Poll returned %v, %v", borrowed, err)
+	}
+	submit(1)
+	submit(2)
+	owned, err := l.Run()
+	if err != nil || len(owned) != 2 || owned[0] != &values[1] || owned[1] != &values[2] {
+		t.Fatalf("Run returned %v, %v", owned, err)
+	}
+	// Probe expired storage to detect a second reference to the last Run result.
+	if borrowed[0] != nil {
+		t.Fatal("Run left a result in the poll buffer")
 	}
 }

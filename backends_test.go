@@ -224,10 +224,11 @@ func (b *idleThenReadyBackend) Poll(completions []takt.Completion) (int, error) 
 	return n, nil
 }
 
-// observingBackend records the buffer length passed to Poll (used by CompletionMemory
-// provider tests to assert wiring).
+// observingBackend records the window offered by the loop to Poll.
 type observingBackend struct {
 	seenBufLen int
+	seenBufCap int
+	pollErr    error
 }
 
 func (b *observingBackend) Submit(op kont.Operation) (takt.Token, error) {
@@ -236,7 +237,8 @@ func (b *observingBackend) Submit(op kont.Operation) (takt.Token, error) {
 
 func (b *observingBackend) Poll(completions []takt.Completion) (int, error) {
 	b.seenBufLen = len(completions)
-	return 0, nil
+	b.seenBufCap = cap(completions)
+	return 0, b.pollErr
 }
 
 // multishotBackend reports two completions on the same token to simulate a

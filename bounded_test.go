@@ -160,9 +160,26 @@ func TestSuccessorUsesSameSlotInLaterTick(t *testing.T) {
 	if err != nil || len(values) != 0 || resumes != 1 || b.offers != 1 || !l.Ready() || l.Pending() != 1 {
 		t.Fatal("successor lost, replayed, or offered in same tick")
 	}
+	if values == nil || cap(values) != 0 {
+		t.Fatalf("expected a non-nil empty batch without spare capacity, got %#v cap=%d", values, cap(values))
+	}
 	values, err = l.Poll()
 	if err != nil || len(values) != 1 || values[0] != 2 || l.Pending() != 0 {
 		t.Fatalf("%v %v", values, err)
+	}
+}
+
+func TestPollMatchesBeyondComputationCapacity(t *testing.T) {
+	// Three stale tokens precede the only live reply in this poll.
+	b := &boundedBackend{n: 3}
+	l := takt.NewLoop[*boundedBackend, int](b, 1, takt.WithMaxCompletions(4))
+	defer l.Drain()
+	if _, done, err := l.SubmitExpr(kont.ExprPerform(numberedOp{7})); err != nil || done {
+		t.Fatalf("submit: done=%v err=%v", done, err)
+	}
+	values, err := l.Poll()
+	if err != nil || !slices.Equal(values, []int{7}) || l.Pending() != 0 {
+		t.Fatalf("Poll returned %v, %v with %d pending", values, err, l.Pending())
 	}
 }
 

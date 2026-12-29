@@ -95,8 +95,8 @@ func (l *SubscriptionLoop[B, A]) Subscribe(op kont.Operation) (Subscription[A], 
 // Poll-level [iox.ErrWouldBlock] is treated as an idle tick. The backend poll
 // contract excludes ready completions paired with a non-nil poll error.
 // Unknown-route completions are stale observations and are ignored. The returned
-// slice is borrowed until the next Poll or Drain. Copy events that must survive
-// that boundary; the runner clears its expired value and error references.
+// slice has capacity equal to its length. Copy events before the next Poll
+// or Drain, which clears the borrowed entries.
 func (l *SubscriptionLoop[B, A]) Poll() ([]StreamEvent[A], error) {
 	clear(l.events)
 	l.events = l.events[:0]
@@ -117,10 +117,11 @@ func (l *SubscriptionLoop[B, A]) Poll() ([]StreamEvent[A], error) {
 	for i := range n {
 		l.handleCompletion(l.completions[i])
 	}
-	if len(l.events) == 0 {
+	count := len(l.events)
+	if count == 0 {
 		return nil, nil
 	}
-	return l.events, nil
+	return l.events[:count:count], nil
 }
 
 func (l *SubscriptionLoop[B, A]) handleCompletion(c StreamCompletion[A]) {
@@ -138,14 +139,16 @@ func (l *SubscriptionLoop[B, A]) handleCompletion(c StreamCompletion[A]) {
 		}
 		l.routes.release(i)
 	}
-	ev := StreamEvent[A]{
+	// Each observation contributes at most one event, even on a live route.
+	i := len(l.events)
+	l.events = l.events[:i+1]
+	l.events[i] = StreamEvent[A]{
 		Subscription: Subscription[A]{id: c.ID},
 		Value:        c.Value,
 		HasValue:     c.HasValue,
 		Final:        !c.More,
 		EventErr:     c.EventErr,
 	}
-	l.events = append(l.events, ev)
 }
 
 // Cancel requests cancellation of sub.
