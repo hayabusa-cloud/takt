@@ -5,6 +5,7 @@
 package takt_test
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"unsafe"
@@ -23,6 +24,15 @@ func TestDefaultCompletionBufSize(t *testing.T) {
 	want := wantBytes / int(unsafe.Sizeof(takt.Completion{}))
 	if takt.DefaultCompletionBufSize != want {
 		t.Fatalf("DefaultCompletionBufSize=%d want %d", takt.DefaultCompletionBufSize, want)
+	}
+}
+
+func TestCompletionBufSize(t *testing.T) {
+	if n := takt.CompletionBufSize(0); n != 0 {
+		t.Fatalf("omitted request = %d, want 0", n)
+	}
+	if n := takt.CompletionBufSize(8, takt.WithSize(12), takt.WithSize(4)); n != 4 {
+		t.Fatalf("last request = %d, want 4", n)
 	}
 }
 
@@ -182,14 +192,19 @@ func TestBoundedMemoryReleaseEmpty(t *testing.T) {
 }
 
 func TestBoundedMemoryReleaseClearsOnReuse(t *testing.T) {
-	var b takt.BoundedMemory
-	buf := b.CompletionBuf(takt.WithSize(64))
+	b := takt.NewBoundedMemory(takt.WithPoolCapacity(1))
+	buf := b.CompletionBuf(takt.WithSize(1))
 	buf[0] = takt.Completion{Token: 99, Value: kont.Resumed("dirty")}
+	buf[:cap(buf)][cap(buf)-1] = buf[0]
+	addr := unsafe.SliceData(buf)
 	b.Release(buf)
-	again := b.CompletionBuf(takt.WithSize(64))
+	again := b.CompletionBuf()
+	if unsafe.SliceData(again) != addr {
+		t.Fatal("expected the same slab")
+	}
 	var zero takt.Completion
-	if again[0] != zero {
-		t.Fatalf("recycled bounded slab not cleared: %+v", again[0])
+	if again[0] != zero || again[len(again)-1] != zero {
+		t.Fatal("Release must clear the full slab")
 	}
 	b.Release(again)
 }
@@ -304,13 +319,23 @@ func (emptyDefaultMemory) CompletionBuf(opts ...takt.CompletionBufOption) []takt
 
 func (emptyDefaultMemory) Release([]takt.Completion) {}
 
-type oversizedMemory struct{}
-
-func (oversizedMemory) CompletionBuf(opts ...takt.CompletionBufOption) []takt.Completion {
-	return make([]takt.Completion, 16)
+type oversizedMemory struct {
+	request      int
+	slab         []takt.Completion
+	returned     []takt.Completion
+	releaseCalls int
 }
 
-func (oversizedMemory) Release([]takt.Completion) {}
+func (m *oversizedMemory) CompletionBuf(opts ...takt.CompletionBufOption) []takt.Completion {
+	m.request = takt.CompletionBufSize(16, opts...)
+	m.slab = make([]takt.Completion, 24)[2:18]
+	return m.slab
+}
+
+func (m *oversizedMemory) Release(buf []takt.Completion) {
+	m.returned = buf
+	m.releaseCalls++
+}
 
 func TestNewLoopRejectsShortCompletionBuffer(t *testing.T) {
 	defer func() {
@@ -336,27 +361,45 @@ func TestNewLoopRejectsEmptyDefaultCompletionBuffer(t *testing.T) {
 		takt.WithMemory(emptyDefaultMemory{}))
 }
 
-func TestNewLoopUsesCustomDefaultBufferSize(t *testing.T) {
-	b := &observingBackend{}
-	l := takt.NewLoop[*observingBackend, int](b, 1, takt.WithMemory(oversizedMemory{}))
-	defer l.Drain()
-	if _, err := l.Poll(); err != nil {
-		t.Fatal(err)
-	}
-	if b.seenBufLen != 16 {
-		t.Fatalf("Poll buffer len=%d want 16", b.seenBufLen)
-	}
-}
-
-func TestNewLoopCapsVisibleLengthOnOversizedProvider(t *testing.T) {
-	b := &observingBackend{}
-	l := takt.NewLoop[*observingBackend, int](b, 1024,
-		takt.WithMemory(oversizedMemory{}), takt.WithMaxCompletions(8))
-	if _, err := l.Poll(); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if b.seenBufLen != 8 {
-		t.Fatalf("Poll saw buffer len %d, want 8", b.seenBufLen)
+func TestLoopReturnsOriginalCompletionSlab(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   int
+		pollErr error
+	}{
+		{"default", 0, nil},
+		{"limited", 8, nil},
+		{"failed", 8, errors.New("poll failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &oversizedMemory{}
+			b := &observingBackend{pollErr: tc.pollErr}
+			opts := []takt.Option{takt.WithMemory(m)}
+			want := 16
+			if tc.limit != 0 {
+				opts = append(opts, takt.WithMaxCompletions(tc.limit))
+				want = tc.limit
+			}
+			l := takt.NewLoop[*observingBackend, int](b, 1, opts...)
+			if m.request != want {
+				t.Errorf("provider saw size %d, want %d", m.request, want)
+			}
+			if _, err := l.Poll(); err != tc.pollErr {
+				t.Errorf("Poll error = %v, want %v", err, tc.pollErr)
+			}
+			if b.seenBufLen != want || b.seenBufCap != want {
+				t.Errorf("Poll got len=%d cap=%d, want both %d", b.seenBufLen, b.seenBufCap, want)
+			}
+			if m.releaseCalls != 0 {
+				t.Error("slab released before Drain")
+			}
+			l.Drain()
+			l.Drain()
+			if m.releaseCalls != 1 || unsafe.SliceData(m.returned) != unsafe.SliceData(m.slab) ||
+				len(m.returned) != len(m.slab) || cap(m.returned) != cap(m.slab) {
+				t.Errorf("Release calls=%d len=%d cap=%d, want original slab once", m.releaseCalls, len(m.returned), cap(m.returned))
+			}
+		})
 	}
 }
 

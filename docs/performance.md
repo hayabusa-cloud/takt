@@ -9,6 +9,9 @@ Lookup costs O(capacity) in the worst case.
 
 Pending records retain a reply's batch index instead of copying its completion.
 All eligible replies are consumed before the slab is cleared or polled again.
+For $C$ computation slots and a poll limit of $W$, the admission queue holds
+$C$ slots. The reply queue and borrowed result buffer each reserve $\min(C,W)$
+slots. A single subscription can fill its entire poll window with events.
 Circular queues wrap at their configured capacity, which can be any positive
 integer. Compact records reduce storage and copying. Measure cache locality
 under the intended workload, especially when moving ownership between cores.

@@ -85,5 +85,7 @@ type Backend[B Backend[B]] interface {
 	// polling operation itself. It returns 0 <= n <= len(completions) and
 	// initializes every entry in completions[:n]. If valid observations precede
 	// a service failure, return that batch with nil before reporting the failure.
+	// [Loop] lends the slice only for this call and sets both its length and
+	// capacity to the observation limit.
 	Poll(completions []Completion) (int, error)
 }

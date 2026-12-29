@@ -16,9 +16,8 @@ import (
 // It is consulted once at construction ([CompletionMemory.CompletionBuf]) and
 // once at explicit [Loop.Drain] ([CompletionMemory.Release]). Completion or
 // failure alone does not return the slab; callers must still drain the loop.
-// It is a loop-level resource rather than a
-// per-dispatch callback, so implementations can choose any allocation strategy
-// that fits their workload.
+// A provider can use [CompletionBufSize] to read the requested size with its
+// own default.
 //
 // CompletionMemory only manages storage for observed completions. It does not
 // change [Backend], [Token], [Completion], or the outcome semantics reported
@@ -30,17 +29,16 @@ import (
 //
 // Requirements:
 //   - when [WithSize] is supplied, CompletionBuf must return at least that
-//     many slots; [Loop] trims the visible length back to the requested size
-//     so [WithMaxCompletions] remains a true cap.
+//     many slots. [Loop] limits both the length and capacity passed to
+//     [Backend.Poll] to the requested size.
 //   - when no size hint is supplied, CompletionBuf must return a non-empty
 //     default slab.
 //   - live slabs must not overlap: a provider must not hand out aliased storage
 //     to two loops (or two live CompletionBuf calls) at the same time.
 //
-// The slice passed to Release must have been obtained from CompletionBuf on the
-// same CompletionMemory. Release transfers ownership of that slab back to the
-// provider: the caller must stop reading, mutating, or retaining aliases to buf
-// after Release returns.
+// [Loop.Drain] passes the original slice to Release, including its length
+// and capacity. Return it to the same provider exactly once. After Release,
+// the caller must stop using the slab and drop any aliases.
 type CompletionMemory interface {
 	CompletionBuf(opts ...CompletionBufOption) []Completion
 	Release(buf []Completion)
@@ -48,16 +46,12 @@ type CompletionMemory interface {
 
 // CompletionBufOption tunes a single [CompletionMemory.CompletionBuf] call.
 type CompletionBufOption interface {
-	applyCompletionBuf(*completionBufConfig)
+	requestedSize() int
 }
 
-type completionBufConfig struct {
-	size int // 0 ⇒ provider default
-}
+type completionBufSize int
 
-type completionBufOptionFunc func(*completionBufConfig)
-
-func (f completionBufOptionFunc) applyCompletionBuf(c *completionBufConfig) { f(c) }
+func (n completionBufSize) requestedSize() int { return int(n) }
 
 // WithSize requests an explicit completion-slab length. Providers may round
 // up to an internal storage boundary; the returned slice still satisfies
@@ -67,18 +61,17 @@ func WithSize(n int) CompletionBufOption {
 	if n <= 0 {
 		panic("takt: WithSize requires n > 0")
 	}
-	return completionBufOptionFunc(func(c *completionBufConfig) { c.size = n })
+	return completionBufSize(n)
 }
 
-func resolveCompletionBufConfig(opts []CompletionBufOption, fallback int) completionBufConfig {
-	cfg := completionBufConfig{size: 0}
-	for _, o := range opts {
-		o.applyCompletionBuf(&cfg)
+// CompletionBufSize returns the last [WithSize] request, or defaultSize when
+// no size was requested. A [CompletionMemory] provider can pass zero as the
+// default to detect an omitted request.
+func CompletionBufSize(defaultSize int, opts ...CompletionBufOption) int {
+	if len(opts) == 0 {
+		return defaultSize
 	}
-	if cfg.size == 0 {
-		cfg.size = fallback
-	}
-	return cfg
+	return opts[len(opts)-1].requestedSize()
 }
 
 // completionSize is the byte size of one Completion entry, fixed at
@@ -115,17 +108,14 @@ var _ CompletionMemory = (*HeapMemory)(nil)
 // default length is [DefaultCompletionBufSize]; only default-sized slabs
 // participate in the internal [sync.Pool].
 func (h *HeapMemory) CompletionBuf(opts ...CompletionBufOption) []Completion {
-	cfg := resolveCompletionBufConfig(opts, DefaultCompletionBufSize)
-	if cfg.size == DefaultCompletionBufSize {
+	n := CompletionBufSize(DefaultCompletionBufSize, opts...)
+	if n == DefaultCompletionBufSize {
 		if v := h.pool.Get(); v != nil {
-			slab := v.(*defaultCompletionSlab)
-			s := slab[:cfg.size]
-			clearCompletions(s)
-			return s
+			return v.(*defaultCompletionSlab)[:]
 		}
-		return new(defaultCompletionSlab)[:cfg.size]
+		return new(defaultCompletionSlab)[:]
 	}
-	return make([]Completion, cfg.size)
+	return make([]Completion, n)
 }
 
 // Release returns the slab to the internal pool when its capacity matches
@@ -136,7 +126,7 @@ func (h *HeapMemory) Release(buf []Completion) {
 	}
 	full := buf[:cap(buf)]
 	clearCompletions(full)
-	h.pool.Put((*defaultCompletionSlab)(unsafe.Pointer(unsafe.SliceData(full))))
+	h.pool.Put((*defaultCompletionSlab)(full))
 }
 
 // BoundedMemory is an `iobuf`-backed [CompletionMemory] provider for steady-state
@@ -158,14 +148,8 @@ type BoundedMemory struct {
 var _ CompletionMemory = (*BoundedMemory)(nil)
 
 type boundedPoolState struct {
-	pool    *iobuf.BoundedPool[*poolSlab]
-	bySlab  map[unsafe.Pointer]*poolSlab // read-only after Fill: data ptr -> slot
-	backing []Completion
-}
-
-type poolSlab struct {
-	idx  int
-	data []Completion
+	slots  *iobuf.BoundedPool[*defaultCompletionSlab]
+	bySlab map[*defaultCompletionSlab]int // read-only after Fill
 }
 
 // DefaultPoolCapacity is the default bounded-pool capacity used by
@@ -211,18 +195,15 @@ func NewBoundedMemory(opts ...BoundedMemoryOption) *BoundedMemory {
 // freshly allocated one, sliced back to the requested length. Larger requests
 // allocate exact-size overflow slabs.
 func (b *BoundedMemory) CompletionBuf(opts ...CompletionBufOption) []Completion {
-	cfg := resolveCompletionBufConfig(opts, DefaultCompletionBufSize)
-	if cfg.size <= DefaultCompletionBufSize {
+	n := CompletionBufSize(DefaultCompletionBufSize, opts...)
+	if n <= DefaultCompletionBufSize {
 		t := b.defaultPool()
-		if idx, err := t.pool.Get(); err == nil {
-			slab := t.pool.Value(idx)
-			s := slab.data[:cfg.size]
-			clearCompletions(s)
-			return s
+		if idx, err := t.slots.Get(); err == nil {
+			return t.slots.Value(idx)[:n]
 		}
-		return make([]Completion, DefaultCompletionBufSize)[:cfg.size]
+		return new(defaultCompletionSlab)[:n]
 	}
-	return make([]Completion, cfg.size)
+	return make([]Completion, n)
 }
 
 // Release returns a default-sized slab to the bounded pool when it was
@@ -232,18 +213,13 @@ func (b *BoundedMemory) Release(buf []Completion) {
 	if cap(buf) != DefaultCompletionBufSize {
 		return
 	}
-	t := &b.pool
-	if t.pool == nil {
-		return
-	}
-	full := buf[:cap(buf)]
-	key := unsafe.Pointer(unsafe.SliceData(full))
-	slot, ok := t.bySlab[key]
+	slab := (*defaultCompletionSlab)(buf[:cap(buf)])
+	idx, ok := b.pool.bySlab[slab]
 	if !ok {
 		return
 	}
-	clearCompletions(slot.data)
-	_ = t.pool.Put(slot.idx)
+	clearCompletions(slab[:])
+	_ = b.pool.slots.Put(idx)
 }
 
 func (b *BoundedMemory) defaultPool() *boundedPoolState {
@@ -253,30 +229,19 @@ func (b *BoundedMemory) defaultPool() *boundedPoolState {
 		if capacity < 1 {
 			capacity = DefaultPoolCapacity
 		}
-		pool := iobuf.NewBoundedPool[*poolSlab](capacity)
-		actualCap := pool.Cap()
-		slabs := make([]*poolSlab, actualCap)
-		bySlab := make(map[unsafe.Pointer]*poolSlab, actualCap)
-		// Keep the default slabs in one contiguous backing block so steady-
-		// state access stays cache-friendly.
-		backing := make([]Completion, actualCap*DefaultCompletionBufSize)
-		for i := range slabs {
-			start := i * DefaultCompletionBufSize
-			end := start + DefaultCompletionBufSize
-			s := &poolSlab{idx: i, data: backing[start:end:end]}
-			slabs[i] = s
-			bySlab[unsafe.Pointer(unsafe.SliceData(s.data))] = s
-		}
+		pool := iobuf.NewBoundedPool[*defaultCompletionSlab](capacity)
+		slabs := make([]defaultCompletionSlab, pool.Cap())
+		bySlab := make(map[*defaultCompletionSlab]int, len(slabs))
 		next := 0
-		pool.Fill(func() *poolSlab {
-			s := slabs[next]
+		pool.Fill(func() *defaultCompletionSlab {
+			s := &slabs[next]
+			bySlab[s] = next
 			next++
 			return s
 		})
 		pool.SetNonblock(true)
-		t.pool = pool
+		t.slots = pool
 		t.bySlab = bySlab
-		t.backing = backing
 	})
 	return t
 }

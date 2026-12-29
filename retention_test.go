@@ -82,6 +82,9 @@ func TestSubscriptionClearsExpiredEvents(t *testing.T) {
 				} else if err != nil || len(events) != start {
 					t.Fatalf("next batch: %v, %v", events, err)
 				}
+				if cap(events) != len(events) {
+					t.Fatalf("borrowed %d events with capacity %d", len(events), cap(events))
+				}
 			}
 			// Intentional storage probe after expiration, not a supported caller use.
 			for _, ev := range borrowed[start:] {

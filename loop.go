@@ -31,7 +31,8 @@ type Loop[B Backend[B], R any] struct {
 	pending            table[Token, pending[R]]
 	admission, replies queue
 	fresh              int
-	completions        []Completion
+	slab               []Completion // original slice for CompletionMemory.Release
+	maxCompletions     int
 	results            []R
 	fatal              error
 }
@@ -45,31 +46,35 @@ func NewLoop[B Backend[B], R any](b B, capacity int, opts ...Option) *Loop[B, R]
 		panic("takt: capacity must be positive")
 	}
 	cfg := resolveLoopConfig(opts)
-	completions := newCompletionBuf(cfg.memory, cfg.maxCompletions)
+	slab, limit := newCompletionBuf(cfg.memory, cfg.maxCompletions)
+	// Each reply consumes one live token and one observation before any
+	// successor can be offered. Stale observations still use the full window.
+	replyLimit := min(capacity, limit)
 	return &Loop[B, R]{
-		backend:     b,
-		memory:      cfg.memory,
-		pending:     newTable[Token, pending[R]](capacity),
-		admission:   newQueue(capacity),
-		replies:     newQueue(capacity),
-		completions: completions,
-		results:     make([]R, 0, len(completions)),
+		backend:        b,
+		memory:         cfg.memory,
+		pending:        newTable[Token, pending[R]](capacity),
+		admission:      newQueue(capacity),
+		replies:        newQueue(replyLimit),
+		slab:           slab,
+		maxCompletions: limit,
+		results:        make([]R, 0, replyLimit),
 	}
 }
 
-func newCompletionBuf(mem CompletionMemory, maxCompletions int) []Completion {
+func newCompletionBuf(mem CompletionMemory, maxCompletions int) ([]Completion, int) {
 	if maxCompletions > 0 {
 		buf := mem.CompletionBuf(WithSize(maxCompletions))
 		if len(buf) < maxCompletions {
 			panic("takt: CompletionMemory returned short completion buffer")
 		}
-		return buf[:maxCompletions]
+		return buf, maxCompletions
 	}
 	buf := mem.CompletionBuf()
 	if len(buf) == 0 {
 		panic("takt: CompletionMemory returned empty default completion buffer")
 	}
-	return buf
+	return buf, len(buf)
 }
 
 // SubmitExpr reserves before evaluating m. Local capacity refusal returns
@@ -124,6 +129,7 @@ func (l *Loop[B, R]) SubmitSuspension(susp *kont.Suspension[R]) error {
 	l.enqueue(i, susp, false)
 	return nil
 }
+
 func (l *Loop[B, R]) enqueue(i int, susp *kont.Suspension[R], deferred bool) {
 	l.pending.entries[i].value = pending[R]{susp: susp, deferred: deferred}
 	l.admission.push(i)
@@ -151,21 +157,29 @@ func (l *Loop[B, R]) Ready() bool {
 // and abort premises; their successors are discarded. The scalar abort profile
 // disposes the remaining batch. Resource-producing bindings must separately own
 // every undelivered result. Results already completed precede the stored error.
-// The returned slice is borrowed until the next Poll, Run or Drain. Copy values
-// that must survive that boundary; the runner clears its expired references.
+//
+// A healthy round that resumes work without finishing a computation returns
+// a non-nil empty slice. An idle round returns nil. The returned slice has
+// capacity equal to its length. Copy results before the next Poll, Run or
+// Drain, which clears the borrowed entries.
 func (l *Loop[B, R]) Poll() ([]R, error) {
-	results, err, _ := l.step()
-	return results, err
+	clear(l.results)
+	n, resumed := l.step(l.results[:cap(l.results)])
+	l.results = l.results[:n]
+	if n == 0 && (!resumed || l.fatal != nil) {
+		return nil, l.fatal
+	}
+	return l.results[:n:n], nil
 }
 
-func (l *Loop[B, R]) step() ([]R, error, bool) {
-	clear(l.results)
-	l.results = l.results[:0]
+// step writes completed results to dst and reports how many it wrote and
+// whether any suspension resumed. Poll reserves one slot per possible reply.
+// Run reserves one per pending computation. A fatal round leaves none pending.
+func (l *Loop[B, R]) step(dst []R) (int, bool) {
 	if l.fatal != nil {
-		return nil, l.fatal, false
+		return 0, false
 	}
-	progress := false
-	for range min(l.admission.size, len(l.completions)) {
+	for range min(l.admission.size, l.maxCompletions) {
 		i := l.admission.pop()
 		p := &l.pending.entries[i].value
 		if !p.deferred {
@@ -179,23 +193,24 @@ func (l *Loop[B, R]) step() ([]R, error, bool) {
 		}
 		if err != nil {
 			l.poison(err)
-			return nil, err, progress
+			return 0, false
 		}
 		if !l.pending.insert(i, token, uint64(token)) {
 			l.poison(ErrLiveTokenReuse)
-			return nil, l.fatal, progress
+			return 0, false
 		}
 	}
-	n, err := l.backend.Poll(l.completions)
+	completions := l.slab[:l.maxCompletions:l.maxCompletions]
+	n, err := l.backend.Poll(completions)
 	if n > 0 {
-		defer clearCompletions(l.completions[:n])
+		defer clearCompletions(completions[:n])
 	}
 	if err != nil && !iox.IsWouldBlock(err) {
 		l.poison(err)
-		return nil, err, progress
+		return 0, false
 	}
 	for j := range n {
-		c := &l.completions[j]
+		c := &completions[j]
 		// Every fetched entry has the binding's disposal, including a fatal suffix.
 		if l.fatal != nil {
 			continue
@@ -215,15 +230,17 @@ func (l *Loop[B, R]) step() ([]R, error, bool) {
 			l.replies.push(i)
 		}
 	}
-	for range min(l.replies.size, len(l.completions)) {
+	written := 0
+	resumed := l.replies.size > 0
+	for range l.replies.size {
 		i := l.replies.pop()
 		p := &l.pending.entries[i].value
-		result, next := p.susp.Resume(l.completions[p.reply].ResumeValue())
+		result, next := p.susp.Resume(completions[p.reply].ResumeValue())
 		p.susp = nil
 		p.reply = 0
-		progress = true
 		if next == nil {
-			l.results = append(l.results, result)
+			dst[written] = result
+			written++
 			l.pending.release(i)
 		} else if l.fatal != nil {
 			next.Discard()
@@ -234,14 +251,8 @@ func (l *Loop[B, R]) step() ([]R, error, bool) {
 	}
 	if l.fatal != nil {
 		l.discard()
-		if len(l.results) == 0 {
-			return nil, l.fatal, progress
-		}
 	}
-	if len(l.results) == 0 && !progress {
-		return nil, nil, false
-	}
-	return l.results, nil, progress
+	return written, resumed
 }
 
 func (l *Loop[B, R]) poison(err error) {
@@ -285,12 +296,13 @@ func (l *Loop[B, R]) Drain() int {
 		l.fatal = ErrDisposed
 	}
 	n := l.discard()
-	if l.completions != nil {
-		l.memory.Release(l.completions)
-		l.completions = nil
+	if l.slab != nil {
+		l.memory.Release(l.slab)
+		l.slab = nil
+		l.memory = nil
 	}
 	clear(l.results)
-	l.results = l.results[:0]
+	l.results = nil
 	return n
 }
 
@@ -300,29 +312,22 @@ func (l *Loop[B, R]) Drain() int {
 func (l *Loop[B, R]) Run() ([]R, error) {
 	clear(l.results)
 	l.results = l.results[:0]
-	if l.fatal != nil {
+	if l.Pending() == 0 {
 		return nil, l.fatal
 	}
-	if l.Pending() == 0 {
-		return nil, nil
-	}
-	all := make([]R, 0, l.Pending())
+	all := make([]R, l.Pending())
+	written := 0
 	var bo iox.Backoff
-	for l.Pending() > 0 {
-		results, err, progress := l.step()
-		all = append(all, results...)
-		if err != nil {
-			return all, err
+	for {
+		n, resumed := l.step(all[written:])
+		written += n
+		if l.Pending() == 0 {
+			return all[:written], l.fatal
 		}
-		if l.fatal != nil {
-			return all, l.fatal
-		}
-		if progress {
+		if resumed {
 			bo.Reset()
-		}
-		if l.Pending() > 0 && !l.Ready() && !progress {
+		} else if !l.Ready() {
 			bo.Wait()
 		}
 	}
-	return all, nil
 }

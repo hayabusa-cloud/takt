@@ -118,7 +118,8 @@ type SubscriptionBackend[B SubscriptionBackend[B, A], A any] interface {
 	// separately from route completions. A poll-level [iox.ErrWouldBlock] means
 	// the stream loop is idle. It returns 0 <= n <= len(completions) and initializes
 	// every entry in completions[:n]. Deliver a valid prefix with nil before
-	// reporting a subsequent service failure.
+	// reporting a subsequent service failure. [SubscriptionLoop] lends the
+	// slice only for this call.
 	Poll(completions []StreamCompletion[A]) (int, error)
 
 	// Cancel requests cancellation of the live route. A successful Cancel moves

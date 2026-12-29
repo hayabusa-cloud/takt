@@ -36,10 +36,10 @@ func WithMemory(m CompletionMemory) Option {
 	return optionFunc(func(c *loopConfig) { c.memory = m })
 }
 
-// WithMaxCompletions caps the per-poll completion slab length and the number
-// of offers, observations and resumptions in their respective phases. If omitted,
-// the CompletionMemory provider chooses this bound (typically
-// [DefaultCompletionBufSize]). Panics if n <= 0.
+// WithMaxCompletions limits each poll to at most n offers, n observations and
+// n resumptions. [Backend.Poll] receives a slice of length and capacity n even
+// when [CompletionMemory] provides a larger buffer. If omitted, the provider's
+// default length sets the limit. Panics if n <= 0.
 func WithMaxCompletions(n int) Option {
 	if n <= 0 {
 		panic("takt: WithMaxCompletions requires n > 0")

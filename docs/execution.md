@@ -40,18 +40,18 @@ In `ExecError`, a `kont.Shift` body sees the wrapped answer when its continuatio
 
 ## One-shot computations
 
-`NewLoop(backend, capacity, options...)` provisions a positive number $C$ of computation records. Each unfinished computation keeps a single slot across suspensions, so $\operatorname{Pending}()\le C$. The size of the completion buffer limits work per poll independently of $C$.
+`NewLoop(backend, capacity, options...)` provisions a positive number $C$ of computation records. Each unfinished computation keeps a single slot across suspensions, so $\operatorname{Pending}()\le C$. The poll limit $W$ comes from `WithMaxCompletions` or the provider’s default buffer length.
 
 `Submit` and `SubmitExpr` reserve before evaluating a program. If the loop is full, they return `iox.ErrWouldBlock` without executing any part of the program. An immediate return releases the record and reports `done == true`. A pending operation enters the local queue. `SubmitSuspension` transfers an unused non-nil suspension on success. On any error the caller retains it.
 
 ### One poll
 
-1. **Offer queued operations.** The loop takes a FIFO snapshot and offers at most the completion buffer’s length in operations. A `Backend.Submit` error means the backend accepted no work for that attempt. WouldBlock queues the same suspension for a later round. Other submission errors abort the loop. An accepted token must be unique among live submissions. Live reuse causes `ErrLiveTokenReuse`. Before reusing a retired token, exclude any delayed observations or control references that could be mistaken for the new submission.
+1. **Offer queued operations.** The loop takes a FIFO snapshot and offers at most $W$ operations. A `Backend.Submit` error means the backend accepted no work for that attempt. WouldBlock queues the same suspension for a later round. Other submission errors abort the loop. An accepted token must be unique among live submissions. Live reuse causes `ErrLiveTokenReuse`. Before reusing a retired token, exclude any delayed observations or control references that could be mistaken for the new submission.
 2. **Collect completions.** `Backend.Poll` fills the first $n$ entries and returns $0\le n\le\mathrm{len}(\mathit{out})$. Poll-level WouldBlock means an idle round. Other poll errors abort the loop. Return any valid batch with a nil error before reporting a later service failure.
 3. **Match the full batch.** The loop skips unknown tokens and removes each matched token before classifying its completion. A WouldBlock completion permits a new offer only after the old submission retired without a reply or hidden partial progress. A matched `iox.ErrMore` means the operation remains live. The loop records `ErrUnsupportedMultishot` and skips delivery of the rest of that batch.
 4. **Resume in observation order.** Eligible replies refer to positions in the current completion buffer. The loop consumes all of them before clearing or reusing it. Each successor reuses the same record and enters a later offer round.
 
-`WithMaxCompletions(n)` bounds offers, observations and resumptions separately. The fixed index accepts all valid token distributions. Lookup, synchronous fatal disposal and `Drain` each cost O(capacity) in the worst case. See [performance](performance.md) for the index, queues and measurement limits.
+The backend can report up to $W$ observations even if only one computation is pending. Each reply consumes a distinct live token, so at most $\min(C,W)$ computations resume in a poll. The fixed index accepts all valid token distributions. Lookup, synchronous fatal disposal and `Drain` each cost O(capacity) in the worst case. See [performance](performance.md) for the index, queues and measurement limits.
 
 `Completion.ResumeValue()` returns `Value` for an ordinary completion. For an inline completion, it invokes the `CompletionDecoder` on the two non-pointer words supplied to `NewInlineCompletion`. This can avoid boxing during the backend poll. Decoding may still allocate.
 
@@ -61,7 +61,7 @@ In `ExecError`, a `kont.Shift` body sees the wrapped answer when its continuatio
 
 A binding must keep replies and any conditions on their delivery valid through batch processing. On a batch fault, earlier stable replies can still resume. The loop discards their successors and the remaining pending suspensions. If the prefix produced results, `Poll` returns them first and reports the stored error on the next call. With no results it reports the error immediately. `Run` returns collected results and the error together. Resource-producing operations need an independent owner for every undelivered descriptor, buffer or other value.
 
-`Poll` returns a slice borrowed until the next `Poll`, `Run` or `Drain`. The runner clears expired references even on idle and fatal returns. Copy results that must survive that boundary. `Run` collects results in a caller-owned slice. Provisioned runner bookkeeping allocates no heap storage during transitions. Program construction, continuations, decoding, backend calls and result collection have separate costs.
+`Poll` returns a slice borrowed until the next `Poll`, `Run` or `Drain`. Its capacity equals its length. Copy results that must survive that boundary. The runner clears expired references even on idle and fatal returns. `Run` collects results directly in a caller-owned slice. Provisioned runner bookkeeping allocates no heap storage during transitions. Program construction, continuations, decoding, backend calls and result collection have separate costs.
 
 ## Subscriptions
 
@@ -73,13 +73,17 @@ A `RouteID` pairs a token with a generation. The zero pair and reuse of a live p
 
 A successful `Cancel` keeps the route live. Repeated calls for that live route return nil without another backend request. A refusal leaves the cancellation available for retry. A final event, local disposal or a fatal error retires the route. `Subscription.IsZero` tests only the handle’s identity. A copied handle stays nonzero after retirement, and a healthy loop returns `ErrUnknownSubscription` for a zero or retired handle.
 
-`Drain` retires every local route and requests cancellation once for each route without an accepted cancellation request. The native binding must handle refused cancellations and dispose of buffered or late resources. The event slice is borrowed until the next `Poll` or `Drain`. The loop clears expired value and error references, including the unused tail after a smaller batch. Referenced payloads follow their own release conditions.
+The event slice has capacity equal to its length. Copy any events you need beyond the next `Poll` or `Drain`. The loop clears expired value and error references, including the unused tail after a smaller batch. Referenced payloads follow their own release conditions.
+
+`Drain` retires every local route and requests cancellation once for each route without an accepted cancellation request. The native binding must handle refused cancellations and dispose of buffered or late resources.
 
 ## Completion storage and native resources
 
 Give each loop one owner, pass it by pointer and serialize all access, including status reads. Callbacks may inspect status. Wait for them to return before making state changes. The abort contract assumes callbacks return normally. Both loops preserve their first fatal error in `Failed()`. An explicit `Drain` is idempotent and records `ErrDisposed` if there was no earlier failure.
 
-`Loop.Drain` returns the completion buffer to its provider exactly once, even after completion or failure. A custom `CompletionMemory` provider must give each live loop exclusive, non-overlapping storage. Without a size hint it returns a nonempty buffer. A `WithSize(n)` request requires at least $n$ entries. The loop limits the visible length to $n$. Release transfers the buffer back to the provider.
+A custom `CompletionMemory` provider must give each live loop exclusive, non-overlapping storage. In `CompletionBuf`, use `takt.CompletionBufSize(defaultSize, opts...)` to read the last `WithSize` request or select your own default. Return a nonempty slice with at least the requested number of entries.
+
+For example, with `WithMaxCompletions(8)` the provider can return a 16-entry buffer. `Backend.Poll` borrows a slice of length and capacity 8 for one call. `Loop.Drain` returns the original 16-entry slice with its original capacity to the provider exactly once, even after completion or failure.
 
 Share `HeapMemory` and `BoundedMemory` providers by pointer. `HeapMemory` uses a `sync.Pool` for default-sized buffers only. `BoundedMemory` pools buffers sized for a 512 KiB budget. `WithPoolCapacity` sets the number retained, rounded up to a power of two. Pool exhaustion allocates another default-sized buffer. Oversized requests allocate exact-size buffers. The pool drops overflow buffers on release. Live storage can exceed the pool capacity.
 
